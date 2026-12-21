@@ -1,0 +1,9 @@
+[Unit]
+Description=Save a sample of the AI subscription quotas every 15 minutes
+
+[Timer]
+OnCalendar=*:0/15
+RandomizedDelaySec=30s
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,391 @@
+use crate::db::{Current, Db, Point};
+use crate::format;
+use crate::model::{DAY, Pace, Provider, Window};
+use crate::{process, service};
+use anyhow::Result;
+use jiff::tz::TimeZone;
+use ratatui::crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
+use ratatui::layout::{Constraint, Layout, Rect};
+use ratatui::style::{Color, Style, Stylize};
+use ratatui::symbols::Marker;
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Axis, Block, Chart, Dataset, GraphType, Paragraph};
+use ratatui::{DefaultTerminal, Frame};
+use std::path::Path;
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::thread::JoinHandle;
+use std::time::Duration;
+
+/// How often an open TUI fetches by itself.
+const AUTO_REFRESH: i64 = 5 * 60;
+/// How often it rereads the database, which the timer also writes to.
+const RELOAD: i64 = 10;
+/// A chart line breaks where samples are further apart than this.
+const GAP: i64 = 45 * 60;
+const RANGES: [(&str, i64); 3] = [("24 hours", DAY), ("7 days", 7 * DAY), ("30 days", 30 * DAY)];
+/// Terminals narrower than this get a short bar, to keep the pace in view.
+const WIDE: u16 = 110;
+/// The trend gets the space the other columns leave, within these bounds.
+const MAX_TREND: usize = 24;
+const MIN_TREND: usize = 6;
+
+struct Row {
+    provider: Provider,
+    window: Window,
+    sampled_at: i64,
+    trend: Vec<Point>,
+}
+
+struct App {
+    tz: TimeZone,
+    now: i64,
+    providers: Vec<Current>,
+    rows: Vec<Row>,
+    selected: usize,
+    /// The open chart's range, as an index into `RANGES`.
+    chart: Option<usize>,
+    points: Vec<Point>,
+    fetching: usize,
+    message: Option<String>,
+    workers: Vec<JoinHandle<()>>,
+}
+
+impl App {
+    fn new(tz: TimeZone, now: i64) -> App {
+        App {
+            tz,
+            now,
+            providers: Vec::new(),
+            rows: Vec::new(),
+            selected: 0,
+            chart: None,
+            points: Vec::new(),
+            fetching: 0,
+            message: None,
+            workers: Vec::new(),
+        }
+    }
+
+    fn load(&mut self, db: &Db) -> Result<()> {
+        // The selection follows its window when rows come or go
+        let selected = self.rows.get(self.selected).map(|r| (r.provider, r.window.id.clone()));
+        self.providers = service::current(db)?;
+        self.rows.clear();
+        for c in &self.providers {
+            for w in &c.windows {
+                let from = self.now - w.trend_span();
+                self.rows.push(Row {
+                    provider: c.provider,
+                    window: w.clone(),
+                    sampled_at: c.succeeded_at.unwrap_or(self.now),
+                    trend: db.points(c.provider, &w.id, from)?,
+                });
+            }
+        }
+        let same = |r: &Row| selected.as_ref().is_some_and(|(p, id)| r.provider == *p && r.window.id == *id);
+        self.selected = self.rows.iter().position(same).unwrap_or(self.selected).min(self.rows.len().saturating_sub(1));
+        self.load_points(db)
+    }
+
+    fn load_points(&mut self, db: &Db) -> Result<()> {
+        self.points = match (self.chart, self.rows.get(self.selected)) {
+            (Some(range), Some(row)) => db.points(row.provider, &row.window.id, self.now - RANGES[range].1)?,
+            _ => Vec::new(),
+        };
+        Ok(())
+    }
+
+    /// Returns false to quit.
+    fn key(&mut self, key: KeyCode) -> bool {
+        let last = self.rows.len().saturating_sub(1);
+        match key {
+            KeyCode::Char('q') => return false,
+            KeyCode::Esc if self.chart.is_none() => return false,
+            KeyCode::Esc | KeyCode::Backspace => self.chart = None,
+            KeyCode::Enter if self.chart.is_some() => self.chart = None,
+            KeyCode::Enter => {
+                if let Some(row) = self.rows.get(self.selected) {
+                    self.chart = Some(if row.window.trend_span() == DAY { 0 } else { 1 });
+                }
+            }
+            KeyCode::Down | KeyCode::Char('j') => self.selected = (self.selected + 1).min(last),
+            KeyCode::Up | KeyCode::Char('k') => self.selected = self.selected.saturating_sub(1),
+            KeyCode::Right | KeyCode::Char('l') => self.chart = self.chart.map(|r| (r + 1).min(RANGES.len() - 1)),
+            KeyCode::Left | KeyCode::Char('h') => self.chart = self.chart.map(|r| r.saturating_sub(1)),
+            _ => {}
+        }
+        true
+    }
+
+    /// Whether every provider was asked so recently that a refresh would do nothing.
+    fn is_fresh(&self) -> bool {
+        self.providers.iter().all(|c| c.attempted_at.is_some_and(|at| self.now - at < service::MIN_INTERVAL))
+    }
+
+    fn draw(&self, frame: &mut Frame) {
+        let [header, body, footer] =
+            Layout::vertical([Constraint::Length(2), Constraint::Min(1), Constraint::Length(1)]).areas(frame.area());
+        let updated = match self.providers.iter().filter_map(|c| c.succeeded_at).max() {
+            _ if self.fetching > 0 => "refreshing…".into(),
+            Some(at) => format!("updated {} ago", format::span(self.now - at)),
+            None => String::new(),
+        };
+        let title = Line::from(vec!["quota".bold(), "  ".into(), updated.dark_gray()]);
+        frame.render_widget(title, header);
+        match (self.chart, self.rows.get(self.selected)) {
+            (Some(range), Some(row)) => self.draw_chart(frame, body, row, range),
+            _ => self.draw_table(frame, body),
+        }
+        let keys = if self.chart.is_some() {
+            "←/→ range  ↑/↓ window  esc back  r refresh  q quit"
+        } else {
+            "↑/↓ select  enter history  r refresh  q quit"
+        };
+        let footer_line = match &self.message {
+            Some(m) => Line::from(m.as_str().yellow()),
+            None => Line::from(keys.dark_gray()),
+        };
+        frame.render_widget(footer_line, footer);
+    }
+
+    fn draw_table(&self, frame: &mut Frame, area: Rect) {
+        let label_width = self.rows.iter().map(|r| r.window.label.chars().count()).max().unwrap_or(0);
+        let bar_width = if area.width < WIDE { 10 } else { 20 };
+        let mut lines: Vec<Line> = Vec::new();
+        let mut selected_line = 0;
+        let mut index = 0;
+        for c in &self.providers {
+            if !lines.is_empty() {
+                lines.push(Line::default());
+            }
+            lines.push(Line::from(c.provider.name().bold()));
+            let loading = self.fetching > 0 && c.succeeded_at.is_none() && c.error.is_none();
+            if loading {
+                lines.push(Line::from("  loading…".dark_gray()));
+            } else if let Some(problem) = format::problem(c, self.now) {
+                lines.push(Line::from(format!("  ! {problem}").red()));
+            }
+            for row in self.rows.iter().filter(|r| r.provider == c.provider) {
+                if index == self.selected {
+                    selected_line = lines.len();
+                }
+                lines.push(self.row_line(row, index == self.selected, label_width, bar_width, area.width as usize));
+                index += 1;
+            }
+        }
+        // Keep the selected row in view on a short terminal
+        let scroll = (selected_line + 2).saturating_sub(area.height as usize);
+        frame.render_widget(Paragraph::new(lines).scroll((scroll as u16, 0)), area);
+    }
+
+    fn row_line(&self, row: &Row, selected: bool, label_width: usize, bar_width: usize, width: usize) -> Line<'static> {
+        let w = &row.window;
+        let pace = w.pace(row.sampled_at, self.now);
+        let color = level(w.used, pace);
+        let span_label = if w.trend_span() == DAY { "24h" } else { " 7d" };
+        let mut line = Line::from(vec![
+            if selected { "› ".cyan().bold() } else { "  ".into() },
+            Span::from(format!("{:<label_width$}  ", w.label)),
+            Span::styled(format::bar(w.used, bar_width), color),
+            Span::styled(format!(" {}  ", format::percent(w.used)), Style::from(color).bold()),
+            Span::from(format!("{:<20}  ", format::reset(w.resets_at, self.now, &self.tz))),
+            Span::styled(format!("{:<20}  ", format::pace(pace, self.now, &self.tz)), color),
+        ]);
+        let room = width.saturating_sub(line.width() + span_label.len() + 1).min(MAX_TREND);
+        if room >= MIN_TREND {
+            let trend = format::sparkline(&row.trend, self.now - w.trend_span(), self.now, room);
+            line.push_span(format!("{span_label} ").dark_gray());
+            line.push_span(trend.cyan());
+        }
+        if pace == Pace::ResetPassed { line.dim() } else { line }
+    }
+
+    fn draw_chart(&self, frame: &mut Frame, area: Rect, row: &Row, range: usize) {
+        let (range_name, length) = RANGES[range];
+        let from = self.now - length;
+        let title = format!(" {} {} · {range_name} ", row.provider.name(), row.window.label);
+        let block = Block::bordered().title(title.bold());
+        if self.points.is_empty() {
+            frame.render_widget(Paragraph::new("No samples in this range yet.").block(block), area);
+            return;
+        }
+        let coordinates: Vec<Vec<(f64, f64)>> = self
+            .points
+            .chunk_by(|a, b| b.at - a.at <= GAP)
+            .map(|part| part.iter().map(|p| (p.at as f64, p.used)).collect())
+            .collect();
+        let datasets = coordinates
+            .iter()
+            .map(|part| {
+                Dataset::default().marker(Marker::Braille).graph_type(GraphType::Line).style(Color::Cyan).data(part)
+            })
+            .collect();
+        let label = |at| format::clock(at, self.now, &self.tz);
+        let chart = Chart::new(datasets)
+            .block(block)
+            .x_axis(
+                Axis::default()
+                    .bounds([from as f64, self.now as f64])
+                    .labels([label(from), label(from + length / 2), "now".into()])
+                    .style(Color::DarkGray),
+            )
+            .y_axis(Axis::default().bounds([0.0, 100.0]).labels(["0%", "50%", "100%"]).style(Color::DarkGray));
+        frame.render_widget(chart, area);
+    }
+}
+
+fn level(used: f64, pace: Pace) -> Color {
+    match pace {
+        Pace::ResetPassed => Color::DarkGray,
+        Pace::Exhausted => Color::Red,
+        _ if used >= 90.0 => Color::Red,
+        Pace::RunsOut { .. } => Color::Yellow,
+        _ if used >= 75.0 => Color::Yellow,
+        _ => Color::Green,
+    }
+}
+
+fn start_refresh(app: &mut App, path: &Path, done: &Sender<Result<()>>) {
+    app.fetching = Provider::ALL.len();
+    app.workers.retain(|w| !w.is_finished());
+    for provider in Provider::ALL {
+        let (path, done) = (path.to_owned(), done.clone());
+        app.workers.push(std::thread::spawn(move || {
+            let result = std::panic::catch_unwind(|| service::refresh(&path, provider))
+                .unwrap_or_else(|_| Err(anyhow::anyhow!("the {} fetch crashed", provider.id())));
+            let _ = done.send(result);
+        }));
+    }
+}
+
+pub fn run(path: &Path, tz: TimeZone) -> Result<()> {
+    // Database trouble shows as a normal error, before the terminal changes
+    let db = Db::open(path)?;
+    let mut app = App::new(tz, service::now());
+    app.load(&db)?;
+    let mut terminal = ratatui::try_init()?;
+    let (tx, rx) = mpsc::channel();
+    let result = event_loop(&mut terminal, &mut app, &db, path, &tx, &rx);
+    let restored = ratatui::try_restore();
+    // Provider CLIs would outlive the TUI otherwise
+    process::cancel_all();
+    for worker in app.workers {
+        let _ = worker.join();
+    }
+    restored?;
+    result
+}
+
+fn event_loop(
+    terminal: &mut DefaultTerminal,
+    app: &mut App,
+    db: &Db,
+    path: &Path,
+    tx: &Sender<Result<()>>,
+    rx: &Receiver<Result<()>>,
+) -> Result<()> {
+    start_refresh(app, path, tx);
+    let mut refreshed_at = app.now;
+    let mut loaded_at = app.now;
+    loop {
+        if process::cancelled() {
+            return Ok(());
+        }
+        app.now = service::now();
+        while let Ok(result) = rx.try_recv() {
+            app.fetching -= 1;
+            if let Err(e) = result {
+                app.message = Some(format!("{e:#}"));
+            }
+            app.load(db)?;
+            loaded_at = app.now;
+        }
+        if app.fetching == 0 && app.now - refreshed_at >= AUTO_REFRESH {
+            start_refresh(app, path, tx);
+            refreshed_at = app.now;
+        }
+        if app.now - loaded_at >= RELOAD {
+            app.load(db)?;
+            loaded_at = app.now;
+        }
+        terminal.draw(|f| app.draw(f))?;
+
+        if !event::poll(Duration::from_millis(250))? {
+            continue;
+        }
+        let Event::Key(key) = event::read()? else { continue };
+        if key.kind != KeyEventKind::Press {
+            continue;
+        }
+        app.message = None;
+        if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
+            return Ok(());
+        }
+        if key.code == KeyCode::Char('r') {
+            if app.fetching > 0 {
+                continue;
+            }
+            if app.is_fresh() {
+                app.message =
+                    Some(format!("Already fresh; providers are asked at most every {}s", service::MIN_INTERVAL));
+            } else {
+                start_refresh(app, path, tx);
+                refreshed_at = app.now;
+            }
+            continue;
+        }
+        if !app.key(key.code) {
+            return Ok(());
+        }
+        app.load_points(db)?;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::tests::{memory, week};
+    use crate::providers::FetchError;
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+
+    fn screen(app: &App) -> String {
+        screen_of(app, 110)
+    }
+
+    fn screen_of(app: &App, width: u16) -> String {
+        let mut terminal = Terminal::new(TestBackend::new(width, 20)).unwrap();
+        terminal.draw(|f| app.draw(f)).unwrap();
+        terminal.backend().to_string()
+    }
+
+    #[test]
+    fn shows_rows_and_failures_and_opens_the_chart() {
+        let mut db = memory();
+        let now = 800_000;
+        for p in [Provider::Claude, Provider::Codex] {
+            db.claim_fetch(p, now, 60).unwrap();
+        }
+        db.save(Provider::Claude, now - 600, &Ok(vec![week(20.0)])).unwrap();
+        db.save(Provider::Claude, now, &Ok(vec![week(40.0)])).unwrap();
+        db.save(Provider::Codex, now, &Err(FetchError { message: "login required".into(), raw: None })).unwrap();
+
+        let mut app = App::new(TimeZone::UTC, now);
+        app.load(&db).unwrap();
+        let table = screen(&app);
+        assert!(table.contains("› Week") && table.contains(" 40%"), "{table}");
+        assert!(table.contains("! login required") && table.contains("! no data yet"), "{table}");
+
+        for width in [85, 95, 110, 130] {
+            let row = screen_of(&app, width).lines().find(|l| l.contains('›')).unwrap().to_owned();
+            assert!(row.contains('▄') || !row.contains("7d"), "the newest sample is cut off at {width}: {row}");
+        }
+
+        assert!(app.key(KeyCode::Enter));
+        app.load_points(&db).unwrap();
+        let chart = screen(&app);
+        assert!(chart.contains("Claude Week · 7 days") && chart.contains("100%"), "{chart}");
+        assert!(app.key(KeyCode::Esc), "esc closes the chart first");
+        assert!(!app.key(KeyCode::Esc));
+    }
+}

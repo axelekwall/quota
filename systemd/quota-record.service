@@ -1,0 +1,9 @@
+[Unit]
+Description=Save a sample of the AI subscription quotas
+
+[Service]
+Type=oneshot
+# User units start with a bare PATH; the provider CLIs are mise shims
+Environment=PATH=%h/.local/share/mise/shims:%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=%h/.cargo/bin/quota record
+TimeoutStartSec=2min
