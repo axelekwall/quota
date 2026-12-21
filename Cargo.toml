@@ -1,6 +1,6 @@
 [package]
 name = "quota"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 description = "Terminal view and history of AI subscription quotas"
 repository = "https://github.com/axelekwall/quota"
