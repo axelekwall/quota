@@ -9,7 +9,9 @@ use std::collections::BTreeMap;
 use std::process::Command;
 
 const REQUESTS: &str = concat!(
-    r#"{"id":1,"method":"initialize","params":{"clientInfo":{"name":"quota","version":"0.1.0"}}}"#,
+    r#"{"id":1,"method":"initialize","params":{"clientInfo":{"name":"quota","version":""#,
+    env!("CARGO_PKG_VERSION"),
+    r#""}}}"#,
     "\n",
     r#"{"method":"initialized"}"#,
     "\n",
