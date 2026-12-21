@@ -14,11 +14,20 @@ TUI keys: `↑`/`↓` select, `enter` opens a window's history, `←`/`→` chan
 
 ## Install
 
+Releases have binaries for Linux (x64, arm64) and macOS (arm64). With [mise](https://mise.jdx.dev):
+
+```sh
+mise use -g github:axelekwall/quota
+```
+
+From source:
+
 ```sh
 cargo install --path . --locked
 ```
 
-To sample every 15 minutes with a systemd user timer:
+To sample every 15 minutes with a systemd user timer (its service expects the binary in
+`~/.cargo/bin`; change `ExecStart` for another place):
 
 ```sh
 cp systemd/quota-record.* ~/.config/systemd/user/
