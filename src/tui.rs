@@ -173,8 +173,20 @@ impl App {
                 index += 1;
             }
         }
-        // Keep the selected row in view on a short terminal
-        let scroll = (selected_line + 2).saturating_sub(area.height as usize);
+        // A short terminal needs the line for the rows
+        let mut area = area;
+        if !self.rows.is_empty() && lines.len() < area.height as usize {
+            let [heading, rest] = Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).areas(area);
+            frame.render_widget(heading_line(label_width, bar_width, area.width as usize), heading);
+            area = rest;
+        }
+        // Keep the selected row in view on a short terminal. The last one also brings up what
+        // is below it: the errors of providers without rows
+        let height = area.height as usize;
+        let mut scroll = (selected_line + 2).saturating_sub(height);
+        if self.selected + 1 == self.rows.len() {
+            scroll = scroll.max(lines.len().saturating_sub(height).min(selected_line));
+        }
         frame.render_widget(Paragraph::new(lines).scroll((scroll as u16, 0)), area);
     }
 
@@ -191,8 +203,7 @@ impl App {
             Span::from(format!("{:<20}  ", format::reset(w.resets_at, self.now, &self.tz))),
             Span::styled(format!("{:<20}  ", format::pace(pace, self.now, &self.tz)), color),
         ]);
-        let room = width.saturating_sub(line.width() + span_label.len() + 1).min(MAX_TREND);
-        if room >= MIN_TREND {
+        if let Some(room) = trend_room(width, line.width()) {
             let trend = format::sparkline(&row.trend, self.now - w.trend_span(), self.now, room);
             line.push_span(format!("{span_label} ").dark_gray());
             line.push_span(trend.cyan());
@@ -232,6 +243,22 @@ impl App {
             .y_axis(Axis::default().bounds([0.0, 100.0]).labels(["0%", "50%", "100%"]).style(Color::DarkGray));
         frame.render_widget(chart, area);
     }
+}
+
+/// The width left for a trend after the other columns and its label, if it is enough.
+fn trend_room(width: usize, taken: usize) -> Option<usize> {
+    let room = width.saturating_sub(taken + "24h ".len()).min(MAX_TREND);
+    (room >= MIN_TREND).then_some(room)
+}
+
+/// Column names, in the widths of `row_line`.
+fn heading_line(label_width: usize, bar_width: usize, width: usize) -> Line<'static> {
+    let used_width = bar_width + 6;
+    let mut text = format!("  {:<label_width$}  {:<used_width$}  {:<20}  {:<20}  ", "", "Used", "Resets in", "Pace");
+    if trend_room(width, text.chars().count()).is_some() {
+        text.push_str("Trend");
+    }
+    Line::from(text.dark_gray())
 }
 
 fn level(used: f64, pace: Pace) -> Color {
@@ -344,17 +371,17 @@ fn event_loop(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::db::tests::{memory, week};
+    use crate::db::tests::{memory, record, week};
     use crate::providers::FetchError;
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
 
     fn screen(app: &App) -> String {
-        screen_of(app, 110)
+        screen_of(app, 110, 20)
     }
 
-    fn screen_of(app: &App, width: u16) -> String {
-        let mut terminal = Terminal::new(TestBackend::new(width, 20)).unwrap();
+    fn screen_of(app: &App, width: u16, height: u16) -> String {
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
         terminal.draw(|f| app.draw(f)).unwrap();
         terminal.backend().to_string()
     }
@@ -363,12 +390,9 @@ mod tests {
     fn shows_rows_and_failures_and_opens_the_chart() {
         let mut db = memory();
         let now = 800_000;
-        for p in [Provider::Claude, Provider::Codex] {
-            db.claim_fetch(p, now, 60).unwrap();
-        }
-        db.save(Provider::Claude, now - 600, &Ok(vec![week(20.0)])).unwrap();
-        db.save(Provider::Claude, now, &Ok(vec![week(40.0)])).unwrap();
-        db.save(Provider::Codex, now, &Err(FetchError { message: "login required".into(), raw: None })).unwrap();
+        record(&mut db, Provider::Claude, now - 600, Ok(vec![week(20.0)]));
+        record(&mut db, Provider::Claude, now, Ok(vec![week(40.0)]));
+        record(&mut db, Provider::Codex, now, Err(FetchError { message: "login required".into(), raw: None }));
 
         let mut app = App::new(TimeZone::UTC, now);
         app.load(&db).unwrap();
@@ -377,9 +401,21 @@ mod tests {
         assert!(table.contains("! login required") && table.contains("! no data yet"), "{table}");
 
         for width in [85, 95, 110, 130] {
-            let row = screen_of(&app, width).lines().find(|l| l.contains('›')).unwrap().to_owned();
+            let row = screen_of(&app, width, 20).lines().find(|l| l.contains('›')).unwrap().to_owned();
             assert!(row.contains('▄') || !row.contains("7d"), "the newest sample is cut off at {width}: {row}");
         }
+
+        // Each name starts where its column does
+        let column = |text: &str, part: &str| {
+            let line = table.lines().find(|l| l.contains(text)).unwrap();
+            line[..line.find(part).unwrap()].chars().count()
+        };
+        assert_eq!(column("Resets in", "Used"), column("› Week", "█"), "{table}");
+        assert_eq!(column("Resets in", "Resets in"), column("› Week", "1d 3h"), "{table}");
+        assert_eq!(column("Resets in", "Trend"), column("› Week", " 7d "), "{table}");
+
+        let short = screen_of(&app, 110, 10);
+        assert!(short.contains("› Week") && short.contains("! no data yet"), "{short}");
 
         assert!(app.key(KeyCode::Enter));
         app.load_points(&db).unwrap();
