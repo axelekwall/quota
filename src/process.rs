@@ -7,7 +7,7 @@ use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 /// The running children, so that quitting can end them.
@@ -28,20 +28,27 @@ pub fn cancel_all() {
 }
 
 pub fn cancelled() -> bool {
-    RUNNING.lock().unwrap().cancelled
+    RUNNING.lock().unwrap().cancelled || signalled()
+}
+
+/// Set by the signal handler.
+static STOP: OnceLock<Arc<AtomicBool>> = OnceLock::new();
+
+fn signalled() -> bool {
+    STOP.get().is_some_and(|stop| stop.load(Ordering::Relaxed))
 }
 
 /// Ends the running commands when quota itself is told to stop: they lead their own process
 /// groups, so a Ctrl-C in the terminal does not reach them. The caller then checks `cancelled`.
 pub fn cancel_on_signals() -> Result<()> {
-    let stop = Arc::new(AtomicBool::new(false));
+    let stop = STOP.get_or_init(Default::default);
     for signal in [SIGINT, SIGTERM, SIGHUP] {
         signal_hook::flag::register(signal, stop.clone())?;
     }
     // A flag to poll, as the handler may do little more, and waking a thread through a socket
     // fails in some sandboxes
     std::thread::spawn(move || {
-        while !stop.load(Ordering::Relaxed) {
+        while !signalled() {
             std::thread::sleep(Duration::from_millis(100));
         }
         cancel_all();
@@ -104,7 +111,7 @@ pub fn run(cmd: &mut Command, input: &str, timeout: Duration, done: impl Fn(&str
     let too_late = || anyhow::anyhow!("{program} did not answer within {}s", timeout.as_secs());
 
     let mut running = RUNNING.lock().unwrap();
-    if running.cancelled {
+    if running.cancelled || signalled() {
         bail!("cancelled");
     }
     let child = cmd

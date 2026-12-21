@@ -3,7 +3,7 @@
 use crate::model::{Provider, Window};
 use crate::providers::FetchError;
 use anyhow::{Context, Result};
-use rusqlite::{Connection, OptionalExtension, Row, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, Row, params};
 use std::fs::{OpenOptions, Permissions};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -97,6 +97,8 @@ fn make_private(path: &Path) -> std::io::Result<()> {
         Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => return Err(e),
         _ => {}
     }
+    // SQLite names them after the file a symlink leads to
+    let path = path.canonicalize()?;
     for suffix in ["", "-wal", "-shm"] {
         let mut file = path.as_os_str().to_owned();
         file.push(suffix);
@@ -113,8 +115,11 @@ impl Db {
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir).with_context(|| format!("cannot create {}", dir.display()))?;
         }
+        // Without SQLITE_OPEN_URI: the path is always a file name, as it is for make_private
+        let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
         make_private(path).with_context(|| format!("cannot create {}", path.display()))?;
-        let conn = Connection::open(path).with_context(|| format!("cannot open {}", path.display()))?;
+        let conn =
+            Connection::open_with_flags(path, flags).with_context(|| format!("cannot open {}", path.display()))?;
         Db::init(conn).with_context(|| format!("cannot use {}", path.display()))
     }
 
@@ -322,17 +327,21 @@ pub mod tests {
     fn the_database_is_private_also_when_it_was_not() {
         let dir = std::env::temp_dir().join(format!("quota-private-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("quota.db");
-        std::fs::write(&path, "").unwrap();
-        std::fs::set_permissions(&path, Permissions::from_mode(0o644)).unwrap();
-        let db = Db::open(&path).unwrap();
+        let (path, link) = (dir.join("quota.db"), dir.join("link.db"));
+        std::os::unix::fs::symlink(&path, &link).unwrap();
+        let first = Db::open(&path).unwrap();
+        for suffix in ["", "-wal", "-shm"] {
+            let file = format!("{}{suffix}", path.display());
+            std::fs::set_permissions(file, Permissions::from_mode(0o644)).unwrap();
+        }
+        let db = Db::open(&link).unwrap();
         let modes: Vec<_> = std::fs::read_dir(&dir)
             .unwrap()
-            .map(|f| f.unwrap().metadata().unwrap().permissions().mode() & 0o777)
+            .map(|f| std::fs::metadata(f.unwrap().path()).unwrap().permissions().mode() & 0o777)
             .collect();
-        drop(db);
+        drop((first, db));
         std::fs::remove_dir_all(&dir).unwrap();
-        assert_eq!(modes, [0o600; 3], "the database, -wal and -shm");
+        assert_eq!(modes, [0o600; 4], "the database, the link to it, -wal and -shm");
     }
 
     #[test]
