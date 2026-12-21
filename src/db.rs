@@ -112,7 +112,8 @@ fn make_private(path: &Path) -> std::io::Result<PathBuf> {
     for suffix in ["", "-wal", "-shm"] {
         let mut file = real.as_os_str().to_owned();
         file.push(suffix);
-        if std::fs::metadata(&file).is_ok_and(|m| m.permissions().mode() & 0o077 != 0) {
+        // Only regular files: a wrong path may name a folder, or a link to something else
+        if std::fs::symlink_metadata(&file).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o077 != 0) {
             // Fails only for another user's file, which is theirs to protect
             let _ = std::fs::set_permissions(&file, Permissions::from_mode(0o600));
         }
@@ -349,6 +350,17 @@ pub mod tests {
         drop((first, db));
         std::fs::remove_dir_all(&dir).unwrap();
         assert_eq!(modes, [0o600; 4], "the database, the link to it, -wal and -shm");
+    }
+
+    #[test]
+    fn a_folder_given_as_the_database_keeps_its_permissions() {
+        let dir = std::env::temp_dir().join(format!("quota-folder-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&dir, Permissions::from_mode(0o755)).unwrap();
+        let opened = Db::open(&dir).is_ok();
+        let mode = std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!((opened, mode), (false, 0o755));
     }
 
     #[test]
