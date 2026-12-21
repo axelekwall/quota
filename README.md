@@ -62,3 +62,7 @@ is shown with its last good numbers. `status` and `record` exit with 1 only when
 SQLite in `~/.local/share/quota/quota.db` (`$XDG_DATA_HOME` is respected; `QUOTA_DB` names
 another file). Output that could not be parsed is kept in the `unparsed` table, the last ten
 per provider, to fix the parser from.
+
+## License
+
+[MIT](LICENSE)
