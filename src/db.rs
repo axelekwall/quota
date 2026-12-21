@@ -218,13 +218,6 @@ impl Db {
             .collect::<Result<_, _>>()?;
         Ok(points)
     }
-
-    pub fn last_point_before(&self, provider: Provider, window: &str, before: i64) -> Result<Option<Point>> {
-        let sql = format!(
-            "SELECT {POINT} FROM samples WHERE provider = ?1 AND window = ?2 AND at < ?3 ORDER BY at DESC LIMIT 1"
-        );
-        Ok(self.0.query_row(&sql, params![provider.id(), window, before], point).optional()?)
-    }
 }
 
 const POINT: &str = "at, used_percent, resets_at";

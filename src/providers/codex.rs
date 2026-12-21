@@ -20,7 +20,11 @@ const REQUESTS: &str = concat!(
 pub fn fetch() -> Result<Output> {
     let out = run(Command::new("codex").arg("app-server"), REQUESTS, super::TIMEOUT, is_answer)?;
     // Notifications come in between; only the answer is worth keeping
-    let answer = out.stdout.lines().find(|l| is_answer(l)).context("codex ended without answering")?;
+    let answer = out
+        .stdout
+        .lines()
+        .find(|l| is_answer(l))
+        .with_context(|| out.failure.clone().unwrap_or_else(|| "codex ended without answering".into()))?;
     Ok(Output { stdout: answer.to_owned(), failure: None })
 }
 
@@ -60,7 +64,9 @@ pub fn parse(raw: &str) -> Result<Vec<Window>> {
     }
     let limits: Limits = serde_json::from_value(answer["result"].take()).context("codex's rate limits have changed")?;
     let snapshots = match limits.rate_limits_by_limit_id {
-        Some(by_id) if !by_id.is_empty() => by_id.into_values().collect(),
+        Some(by_id) if !by_id.is_empty() => {
+            by_id.into_iter().map(|(id, s)| Snapshot { limit_id: s.limit_id.or(Some(id)), ..s }).collect()
+        }
         _ => vec![limits.rate_limits],
     };
 
@@ -107,7 +113,7 @@ mod tests {
     fn reads_every_limit_and_reports_rpc_errors() {
         let raw = r#"{"id":2,"result":{"rateLimits":{},"rateLimitsByLimitId":{
             "codex":{"limitId":"codex","primary":{"usedPercent":1,"windowDurationMins":300},"secondary":{"usedPercent":2,"windowDurationMins":10080}},
-            "extra":{"limitId":"extra","limitName":"Extra","primary":{"usedPercent":3,"windowDurationMins":10080}}}}}"#;
+            "extra":{"limitName":"Extra","primary":{"usedPercent":3,"windowDurationMins":10080}}}}}"#;
         let labels: Vec<_> = parse(raw).unwrap().into_iter().map(|w| w.label).collect();
         assert_eq!(labels, ["5h", "Week", "Week · Extra"]);
         let err = parse(r#"{"id":2,"error":{"code":-1,"message":"login required"}}"#).unwrap_err();

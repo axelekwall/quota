@@ -5,6 +5,8 @@ use anyhow::Result;
 use std::path::Path;
 use std::time::Duration;
 
+const INTERRUPTED: &str = "the last fetch was interrupted";
+
 /// Claude is known to refuse usage requests that come too often.
 pub const MIN_INTERVAL: i64 = 60;
 
@@ -20,6 +22,10 @@ pub fn refresh(path: &Path, provider: Provider) -> Result<()> {
     if !db.claim_fetch(provider, now(), MIN_INTERVAL)? {
         while is_running(&db.current(provider)?, now()) && !process::cancelled() {
             std::thread::sleep(Duration::from_millis(100));
+        }
+        if db.current(provider)?.finished_at.is_none() && !process::cancelled() {
+            let error = providers::FetchError { message: INTERRUPTED.into(), raw: None };
+            db.save(provider, now(), &Err(error))?;
         }
         return Ok(());
     }
@@ -52,6 +58,19 @@ pub fn current(db: &Db) -> Result<Vec<Current>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_fetch_that_died_is_reported() {
+        let path = std::env::temp_dir().join(format!("quota-test-{}.db", std::process::id()));
+        // Too long ago to be running, too recent to try again
+        Db::open(&path).unwrap().claim_fetch(Provider::Claude, now() - 52, MIN_INTERVAL).unwrap();
+        refresh(&path, Provider::Claude).unwrap();
+        let error = Db::open(&path).unwrap().current(Provider::Claude).unwrap().error;
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+        }
+        assert_eq!(error.as_deref(), Some(INTERRUPTED));
+    }
 
     #[test]
     fn a_fetch_is_running_until_it_ends_or_must_have_died() {

@@ -1,6 +1,6 @@
 use crate::db::{Db, Point};
 use crate::format;
-use crate::model::{HOUR, Provider, Window};
+use crate::model::{DAY, HOUR, Provider, Window};
 use anyhow::Result;
 use jiff::civil::Date;
 use jiff::tz::TimeZone;
@@ -10,6 +10,9 @@ use serde::Serialize;
 /// A fall of at least this many points is a reset, also when it comes before the reset time
 /// (providers grant those). A smaller one is rounding by the provider.
 const RESET_DROP: f64 = 3.0;
+
+/// How far ahead of the range to read, to know the level it starts from: the longest window.
+const LEAD: i64 = 7 * DAY;
 
 #[derive(Debug, PartialEq, Serialize)]
 pub struct Day {
@@ -35,12 +38,12 @@ fn was_reset(before: &Point, after: &Point) -> bool {
     passed || before.used - after.used >= RESET_DROP
 }
 
-/// `before` is the last sample ahead of `points`, to count the first day's use from.
-pub fn by_day(before: Option<Point>, points: &[Point], tz: &TimeZone) -> Vec<Day> {
+/// Leaves out the days before `from`; their points only tell what was used by then.
+pub fn by_day(points: &[Point], from: i64, tz: &TimeZone) -> Vec<Day> {
     let mut days: Vec<Day> = Vec::new();
-    let mut previous = before;
+    let mut previous: Option<Point> = None;
     // The highest level since the last reset, so that coming back from a rounding dip is not use
-    let mut level = before.map(|p| p.used);
+    let mut level: Option<f64> = None;
     for p in points {
         let date = Timestamp::from_second(p.at).unwrap_or_default().to_zoned_datetime(tz.clone()).date();
         if previous.is_some_and(|before| was_reset(&before, p)) {
@@ -49,6 +52,9 @@ pub fn by_day(before: Option<Point>, points: &[Point], tz: &TimeZone) -> Vec<Day
         let used = (p.used - level.unwrap_or(p.used)).max(0.0);
         level = Some(level.map_or(p.used, |l| l.max(p.used)));
         previous = Some(*p);
+        if p.at < from {
+            continue;
+        }
         match days.last_mut().filter(|d| d.date == date) {
             Some(d) => {
                 d.peak_percent = d.peak_percent.max(p.used);
@@ -72,7 +78,7 @@ fn series(db: &Db, provider: Option<Provider>, since: i64, tz: &TimeZone) -> Res
     let mut all = Vec::new();
     for p in Provider::ALL.into_iter().filter(|p| provider.is_none_or(|only| only == *p)) {
         for w in db.windows_since(p, since)? {
-            let days = by_day(db.last_point_before(p, &w.id, since)?, &db.points(p, &w.id, since)?, tz);
+            let days = by_day(&db.points(p, &w.id, since - LEAD)?, since, tz);
             all.push((p, w, days));
         }
     }
@@ -115,7 +121,6 @@ pub fn render(db: &Db, provider: Option<Provider>, days: u32, json: bool, now: i
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::DAY;
 
     fn point(at: i64, used: f64, resets_at: i64) -> Point {
         Point { at, used, resets_at: Some(resets_at) }
@@ -126,7 +131,7 @@ mod tests {
         let far = 30 * DAY;
         let points = [(0, 40.0), (100, 60.0), (200, 59.0), (250, 60.0), (300, 5.0), (DAY, 8.0)]
             .map(|(at, used)| point(at, used, far));
-        let days = by_day(None, &points, &TimeZone::UTC);
+        let days = by_day(&points, 0, &TimeZone::UTC);
         assert_eq!(days.len(), 2);
         assert_eq!((days[0].peak_percent, days[0].used_points, days[0].samples), (60.0, 25.0, 5));
         assert_eq!((days[1].peak_percent, days[1].used_points), (8.0, 3.0));
@@ -135,14 +140,16 @@ mod tests {
     #[test]
     fn a_passed_reset_counts_even_when_the_level_rose() {
         let before = point(900, 10.0, 1000);
-        let used = |after| by_day(Some(before), &[after], &TimeZone::UTC)[0].used_points;
+        let used = |after| by_day(&[before, after], 0, &TimeZone::UTC)[0].used_points;
         assert_eq!(used(point(1800, 15.0, 1000 + 5 * HOUR)), 15.0);
         assert_eq!(used(point(1800, 15.0, 1000)), 5.0, "the same reset time, rounded");
     }
 
     #[test]
-    fn the_first_day_counts_from_the_sample_before_it() {
-        let days = by_day(Some(point(-300, 10.0, DAY)), &[point(600, 30.0, DAY)], &TimeZone::UTC);
+    fn the_first_day_counts_from_the_level_before_it() {
+        // 9% is a rounding dip, so the level at midnight is 10%
+        let points = [(-600, 10.0), (-300, 9.0), (600, 30.0)].map(|(at, used)| point(at, used, DAY));
+        let days = by_day(&points, 0, &TimeZone::UTC);
         assert_eq!((days.len(), days[0].used_points, days[0].samples), (1, 20.0, 1));
     }
 
