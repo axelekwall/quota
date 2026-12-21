@@ -25,7 +25,7 @@ pub fn refresh(path: &Path, provider: Provider) -> Result<()> {
     }
     let result = providers::fetch(provider, now());
     if process::cancelled() {
-        return db.release_fetch(provider);
+        return db.end_cancelled_fetch(provider);
     }
     db.save(provider, now(), &result)
 }

@@ -121,9 +121,9 @@ impl Db {
         Ok(changed == 1)
     }
 
-    /// Undoes a claim whose fetch was cancelled.
-    pub fn release_fetch(&self, provider: Provider) -> Result<()> {
-        self.0.execute("UPDATE fetches SET attempted_at = 0 WHERE provider = ?1", [provider.id()])?;
+    /// Ends a cancelled fetch. It still counts as an attempt: the provider may have been asked.
+    pub fn end_cancelled_fetch(&self, provider: Provider) -> Result<()> {
+        self.0.execute("UPDATE fetches SET finished_at = attempted_at WHERE provider = ?1", [provider.id()])?;
         Ok(())
     }
 
@@ -288,6 +288,8 @@ pub mod tests {
     fn fetches_are_spaced_out_per_provider() {
         let db = memory();
         assert!(db.claim_fetch(Provider::Claude, 1000, 60).unwrap());
+        db.end_cancelled_fetch(Provider::Claude).unwrap();
+        assert_eq!(db.current(Provider::Claude).unwrap().finished_at, Some(1000));
         assert!(!db.claim_fetch(Provider::Claude, 1059, 60).unwrap());
         assert!(db.claim_fetch(Provider::Codex, 1059, 60).unwrap());
         assert!(db.claim_fetch(Provider::Claude, 1060, 60).unwrap());
