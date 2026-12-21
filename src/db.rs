@@ -4,6 +4,8 @@ use crate::model::{Provider, Window};
 use crate::providers::FetchError;
 use anyhow::{Context, Result};
 use rusqlite::{Connection, OptionalExtension, Row, params};
+use std::fs::{OpenOptions, Permissions};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -50,6 +52,10 @@ const KEEP_UNPARSED: i64 = 10;
 
 pub struct Db(Connection);
 
+/// The right to end one fetch: the time it was attempted.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Claim(i64);
+
 /// A provider's latest known state.
 #[derive(Clone, Debug)]
 pub struct Current {
@@ -81,11 +87,27 @@ pub fn default_path() -> Result<PathBuf> {
     Ok(data.join("quota/quota.db"))
 }
 
+/// Creates the file for the owner only, and closes an existing one to others. SQLite gives
+/// its -wal and -shm files the database's permissions.
+fn make_private(path: &Path) -> std::io::Result<()> {
+    OpenOptions::new().create(true).append(true).mode(0o600).open(path)?;
+    for suffix in ["", "-wal", "-shm"] {
+        let mut file = path.as_os_str().to_owned();
+        file.push(suffix);
+        if std::fs::metadata(&file).is_ok_and(|m| m.permissions().mode() & 0o077 != 0) {
+            // Fails only for another user's file, which is theirs to protect
+            let _ = std::fs::set_permissions(&file, Permissions::from_mode(0o600));
+        }
+    }
+    Ok(())
+}
+
 impl Db {
     pub fn open(path: &Path) -> Result<Db> {
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir).with_context(|| format!("cannot create {}", dir.display()))?;
         }
+        make_private(path).with_context(|| format!("cannot create {}", path.display()))?;
         let conn = Connection::open(path).with_context(|| format!("cannot open {}", path.display()))?;
         Db::init(conn).with_context(|| format!("cannot use {}", path.display()))
     }
@@ -109,8 +131,9 @@ impl Db {
     }
 
     /// Reserves the next fetch, unless one was attempted less than `min_interval` seconds ago.
-    /// Atomic, so two processes never fetch the same provider together.
-    pub fn claim_fetch(&self, provider: Provider, now: i64, min_interval: i64) -> Result<bool> {
+    /// Atomic, so two processes never fetch the same provider together. The result is saved
+    /// with the returned claim.
+    pub fn claim_fetch(&self, provider: Provider, now: i64, min_interval: i64) -> Result<Option<Claim>> {
         let changed = self.0.execute(
             "INSERT INTO fetches (provider, attempted_at) VALUES (?1, ?2)
              ON CONFLICT (provider) DO UPDATE SET attempted_at = ?2, finished_at = NULL
@@ -118,17 +141,34 @@ impl Db {
              WHERE attempted_at <= ?2 - ?3 OR attempted_at > ?2",
             params![provider.id(), now, min_interval],
         )?;
-        Ok(changed == 1)
+        Ok((changed == 1).then_some(Claim(now)))
     }
 
-    /// Ends a cancelled fetch. It still counts as an attempt: the provider may have been asked.
-    pub fn end_cancelled_fetch(&self, provider: Provider) -> Result<()> {
-        self.0.execute("UPDATE fetches SET finished_at = attempted_at WHERE provider = ?1", [provider.id()])?;
-        Ok(())
+    /// The claim of a fetch that has not ended.
+    pub fn open_claim(&self, provider: Provider) -> Result<Option<Claim>> {
+        let sql = "SELECT attempted_at FROM fetches WHERE provider = ?1 AND finished_at IS NULL";
+        Ok(self.0.query_row(sql, [provider.id()], |r| r.get(0).map(Claim)).optional()?)
     }
 
-    pub fn save(&mut self, provider: Provider, at: i64, result: &Result<Vec<Window>, FetchError>) -> Result<()> {
+    /// Ends the claimed fetch with its result. Does nothing when that fetch has already ended
+    /// or another one has taken its place.
+    pub fn save(
+        &mut self,
+        provider: Provider,
+        claim: Claim,
+        at: i64,
+        result: &Result<Vec<Window>, FetchError>,
+    ) -> Result<()> {
         let tx = self.0.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let error = result.as_ref().err().map(|e| &e.message);
+        let changed = tx.execute(
+            "UPDATE fetches SET finished_at = ?3, error = ?4, succeeded_at = iif(?4 IS NULL, ?3, succeeded_at)
+             WHERE provider = ?1 AND attempted_at = ?2 AND finished_at IS NULL",
+            params![provider.id(), claim.0, at, error],
+        )?;
+        if changed == 0 {
+            return Ok(());
+        }
         match result {
             Ok(windows) => {
                 for (position, w) in windows.iter().enumerate() {
@@ -148,28 +188,19 @@ impl Db {
                         ],
                     )?;
                 }
+            }
+            Err(FetchError { message, raw: Some(raw) }) => {
                 tx.execute(
-                    "UPDATE fetches SET succeeded_at = ?2, finished_at = ?2, error = NULL WHERE provider = ?1",
-                    params![provider.id(), at],
+                    "INSERT INTO unparsed (provider, at, error, raw) VALUES (?1, ?2, ?3, ?4)",
+                    params![provider.id(), at, message, raw],
+                )?;
+                tx.execute(
+                    "DELETE FROM unparsed WHERE provider = ?1 AND id NOT IN
+                     (SELECT id FROM unparsed WHERE provider = ?1 ORDER BY id DESC LIMIT ?2)",
+                    params![provider.id(), KEEP_UNPARSED],
                 )?;
             }
-            Err(e) => {
-                tx.execute(
-                    "UPDATE fetches SET finished_at = ?2, error = ?3 WHERE provider = ?1",
-                    params![provider.id(), at, e.message],
-                )?;
-                if let Some(raw) = &e.raw {
-                    tx.execute(
-                        "INSERT INTO unparsed (provider, at, error, raw) VALUES (?1, ?2, ?3, ?4)",
-                        params![provider.id(), at, e.message, raw],
-                    )?;
-                    tx.execute(
-                        "DELETE FROM unparsed WHERE provider = ?1 AND id NOT IN
-                         (SELECT id FROM unparsed WHERE provider = ?1 ORDER BY id DESC LIMIT ?2)",
-                        params![provider.id(), KEEP_UNPARSED],
-                    )?;
-                }
-            }
+            Err(_) => {}
         }
         tx.commit()?;
         Ok(())
@@ -244,14 +275,18 @@ pub mod tests {
         Window { id: "week".into(), label: "Week".into(), used, duration_mins: Some(10080), resets_at: Some(900_000) }
     }
 
+    /// Claims and saves in one go.
+    pub fn record(db: &mut Db, p: Provider, at: i64, result: Result<Vec<Window>, FetchError>) {
+        let claim = db.claim_fetch(p, at, 0).unwrap().unwrap();
+        db.save(p, claim, at, &result).unwrap();
+    }
+
     #[test]
     fn a_failure_keeps_the_last_good_sample() {
         let mut db = memory();
         let p = Provider::Claude;
-        assert!(db.claim_fetch(p, 1000, 60).unwrap());
-        db.save(p, 1000, &Ok(vec![week(10.0)])).unwrap();
-        assert!(db.claim_fetch(p, 2000, 60).unwrap());
-        db.save(p, 2000, &Err(FetchError { message: "changed".into(), raw: Some("text".into()) })).unwrap();
+        record(&mut db, p, 1000, Ok(vec![week(10.0)]));
+        record(&mut db, p, 2000, Err(FetchError { message: "changed".into(), raw: Some("text".into()) }));
 
         let c = db.current(p).unwrap();
         assert_eq!((c.attempted_at, c.succeeded_at, c.error.as_deref()), (Some(2000), Some(1000), Some("changed")));
@@ -259,9 +294,39 @@ pub mod tests {
         let raw: String = db.0.query_row("SELECT raw FROM unparsed", [], |r| r.get(0)).unwrap();
         assert_eq!(raw, "text");
 
-        db.save(p, 3000, &Ok(vec![week(12.0)])).unwrap();
+        record(&mut db, p, 3000, Ok(vec![week(12.0)]));
         assert_eq!(db.current(p).unwrap().error, None);
         assert_eq!(db.points(p, "week", 0).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn a_fetch_can_end_only_itself() {
+        let mut db = memory();
+        let p = Provider::Claude;
+        let old = db.claim_fetch(p, 1000, 60).unwrap().unwrap();
+        let new = db.claim_fetch(p, 1060, 60).unwrap().unwrap();
+        db.save(p, old, 1061, &Ok(vec![week(99.0)])).unwrap();
+        assert_eq!(db.open_claim(p).unwrap(), Some(new));
+        db.save(p, new, 1062, &Ok(vec![week(10.0)])).unwrap();
+        assert_eq!(db.open_claim(p).unwrap(), None);
+        assert_eq!(db.points(p, "week", 0).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn the_database_is_private_also_when_it_was_not() {
+        let dir = std::env::temp_dir().join(format!("quota-private-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("quota.db");
+        std::fs::write(&path, "").unwrap();
+        std::fs::set_permissions(&path, Permissions::from_mode(0o644)).unwrap();
+        let db = Db::open(&path).unwrap();
+        let modes: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|f| f.unwrap().metadata().unwrap().permissions().mode() & 0o777)
+            .collect();
+        drop(db);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(modes, [0o600; 3], "the database, -wal and -shm");
     }
 
     #[test]
@@ -280,12 +345,11 @@ pub mod tests {
     #[test]
     fn fetches_are_spaced_out_per_provider() {
         let db = memory();
-        assert!(db.claim_fetch(Provider::Claude, 1000, 60).unwrap());
-        db.end_cancelled_fetch(Provider::Claude).unwrap();
-        assert_eq!(db.current(Provider::Claude).unwrap().finished_at, Some(1000));
-        assert!(!db.claim_fetch(Provider::Claude, 1059, 60).unwrap());
-        assert!(db.claim_fetch(Provider::Codex, 1059, 60).unwrap());
-        assert!(db.claim_fetch(Provider::Claude, 1060, 60).unwrap());
-        assert!(db.claim_fetch(Provider::Claude, 500, 60).unwrap(), "clock set back");
+        let claims = |p, now| db.claim_fetch(p, now, 60).unwrap().is_some();
+        assert!(claims(Provider::Claude, 1000));
+        assert!(!claims(Provider::Claude, 1059));
+        assert!(claims(Provider::Codex, 1059));
+        assert!(claims(Provider::Claude, 1060));
+        assert!(claims(Provider::Claude, 500), "clock set back");
     }
 }

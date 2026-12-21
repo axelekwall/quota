@@ -1,11 +1,13 @@
 use crate::db::{Current, Db};
 use crate::model::Provider;
+use crate::providers::FetchError;
 use crate::{process, providers};
 use anyhow::Result;
 use std::path::Path;
 use std::time::Duration;
 
 const INTERRUPTED: &str = "the last fetch was interrupted";
+const CANCELLED: &str = "the last refresh was cancelled";
 
 /// Claude is known to refuse usage requests that come too often.
 pub const MIN_INTERVAL: i64 = 60;
@@ -19,21 +21,26 @@ pub fn now() -> i64 {
 /// A failed fetch is saved as the provider's error; only database trouble is returned.
 pub fn refresh(path: &Path, provider: Provider) -> Result<()> {
     let mut db = Db::open(path)?;
-    if !db.claim_fetch(provider, now(), MIN_INTERVAL)? {
-        while is_running(&db.current(provider)?, now()) && !process::cancelled() {
-            std::thread::sleep(Duration::from_millis(100));
-        }
-        if db.current(provider)?.finished_at.is_none() && !process::cancelled() {
-            let error = providers::FetchError { message: INTERRUPTED.into(), raw: None };
-            db.save(provider, now(), &Err(error))?;
-        }
-        return Ok(());
+    let failed = |message: &str| Err(FetchError { message: message.into(), raw: None });
+    if let Some(claim) = db.claim_fetch(provider, now(), MIN_INTERVAL)? {
+        let result = providers::fetch(provider, now());
+        // It still counts as an attempt: the provider may have been asked
+        let result = if process::cancelled() { failed(CANCELLED) } else { result };
+        return db.save(provider, claim, now(), &result);
     }
-    let result = providers::fetch(provider, now());
-    if process::cancelled() {
-        return db.end_cancelled_fetch(provider);
+    while is_running(&db.current(provider)?, now()) {
+        if process::cancelled() {
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_millis(100));
     }
-    db.save(provider, now(), &result)
+    if let Some(claim) = db.open_claim(provider)? {
+        // Checked again by its claim: a new fetch may have started since
+        if !is_running(&db.current(provider)?, now()) {
+            db.save(provider, claim, now(), &failed(INTERRUPTED))?;
+        }
+    }
+    Ok(())
 }
 
 /// A process that died during its fetch counts as running only until the fetch would have ended.

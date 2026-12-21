@@ -173,8 +173,13 @@ impl App {
                 index += 1;
             }
         }
-        // Keep the selected row in view on a short terminal
-        let scroll = (selected_line + 2).saturating_sub(area.height as usize);
+        // Keep the selected row in view on a short terminal. The last one also brings up what
+        // is below it: the errors of providers without rows
+        let height = area.height as usize;
+        let mut scroll = (selected_line + 2).saturating_sub(height);
+        if self.selected + 1 == self.rows.len() {
+            scroll = scroll.max(lines.len().saturating_sub(height).min(selected_line));
+        }
         frame.render_widget(Paragraph::new(lines).scroll((scroll as u16, 0)), area);
     }
 
@@ -344,17 +349,17 @@ fn event_loop(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::db::tests::{memory, week};
+    use crate::db::tests::{memory, record, week};
     use crate::providers::FetchError;
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
 
     fn screen(app: &App) -> String {
-        screen_of(app, 110)
+        screen_of(app, 110, 20)
     }
 
-    fn screen_of(app: &App, width: u16) -> String {
-        let mut terminal = Terminal::new(TestBackend::new(width, 20)).unwrap();
+    fn screen_of(app: &App, width: u16, height: u16) -> String {
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
         terminal.draw(|f| app.draw(f)).unwrap();
         terminal.backend().to_string()
     }
@@ -363,12 +368,9 @@ mod tests {
     fn shows_rows_and_failures_and_opens_the_chart() {
         let mut db = memory();
         let now = 800_000;
-        for p in [Provider::Claude, Provider::Codex] {
-            db.claim_fetch(p, now, 60).unwrap();
-        }
-        db.save(Provider::Claude, now - 600, &Ok(vec![week(20.0)])).unwrap();
-        db.save(Provider::Claude, now, &Ok(vec![week(40.0)])).unwrap();
-        db.save(Provider::Codex, now, &Err(FetchError { message: "login required".into(), raw: None })).unwrap();
+        record(&mut db, Provider::Claude, now - 600, Ok(vec![week(20.0)]));
+        record(&mut db, Provider::Claude, now, Ok(vec![week(40.0)]));
+        record(&mut db, Provider::Codex, now, Err(FetchError { message: "login required".into(), raw: None }));
 
         let mut app = App::new(TimeZone::UTC, now);
         app.load(&db).unwrap();
@@ -377,9 +379,12 @@ mod tests {
         assert!(table.contains("! login required") && table.contains("! no data yet"), "{table}");
 
         for width in [85, 95, 110, 130] {
-            let row = screen_of(&app, width).lines().find(|l| l.contains('›')).unwrap().to_owned();
+            let row = screen_of(&app, width, 20).lines().find(|l| l.contains('›')).unwrap().to_owned();
             assert!(row.contains('▄') || !row.contains("7d"), "the newest sample is cut off at {width}: {row}");
         }
+
+        let short = screen_of(&app, 110, 10);
+        assert!(short.contains("› Week") && short.contains("! no data yet"), "{short}");
 
         assert!(app.key(KeyCode::Enter));
         app.load_points(&db).unwrap();
