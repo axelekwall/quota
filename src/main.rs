@@ -85,7 +85,11 @@ fn run(cli: Cli) -> Result<ExitCode> {
 
 /// One broken provider is reported but is not a failure while another works.
 fn exit_code(all: &[Current]) -> ExitCode {
-    if all.iter().all(|c| c.error.is_some()) { ExitCode::FAILURE } else { ExitCode::SUCCESS }
+    if all.iter().all(|c| c.error.is_some() || c.succeeded_at.is_none()) {
+        ExitCode::FAILURE
+    } else {
+        ExitCode::SUCCESS
+    }
 }
 
 /// A closed pipe, as with `quota history | head`, is not an error.

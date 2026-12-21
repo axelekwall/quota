@@ -4,17 +4,43 @@ use anyhow::{Context, Result, bail};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, Stdio};
+use std::sync::Mutex;
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::{Duration, Instant};
+
+/// The running children, so that quitting can end them.
+struct Running {
+    groups: Vec<i32>,
+    cancelled: bool,
+}
+
+static RUNNING: Mutex<Running> = Mutex::new(Running { groups: Vec::new(), cancelled: false });
+
+/// Ends every running command, and lets no new one start.
+pub fn cancel_all() {
+    let mut running = RUNNING.lock().unwrap();
+    running.cancelled = true;
+    for group in &running.groups {
+        unsafe { libc::kill(-group, libc::SIGKILL) };
+    }
+}
+
+pub fn cancelled() -> bool {
+    RUNNING.lock().unwrap().cancelled
+}
 
 /// Kills the child's whole process group when dropped, so helpers it started go too.
 struct Group(Child);
 
 impl Drop for Group {
     fn drop(&mut self) {
-        // The child leads its own group (process_group(0)), and is not reaped before this.
-        unsafe { libc::kill(-(self.0.id() as i32), libc::SIGKILL) };
+        // The child leads its own group (process_group(0)). It is reaped under the lock, so
+        // its id cannot be reused while it is still listed.
+        let id = self.0.id() as i32;
+        let mut running = RUNNING.lock().unwrap();
+        unsafe { libc::kill(-id, libc::SIGKILL) };
         let _ = self.0.wait();
+        running.groups.retain(|group| *group != id);
     }
 }
 
@@ -22,6 +48,10 @@ impl Drop for Group {
 /// `done` accepts, or all of it when the command ends by itself.
 pub fn run(cmd: &mut Command, input: &str, timeout: Duration, done: impl Fn(&str) -> bool) -> Result<String> {
     let program = cmd.get_program().to_string_lossy().into_owned();
+    let mut running = RUNNING.lock().unwrap();
+    if running.cancelled {
+        bail!("cancelled");
+    }
     let child = cmd
         // A neutral directory: the CLIs pick up project settings from the current one
         .current_dir("/")
@@ -34,6 +64,8 @@ pub fn run(cmd: &mut Command, input: &str, timeout: Duration, done: impl Fn(&str
             std::io::ErrorKind::NotFound => anyhow::anyhow!("{program} is not installed or not on PATH"),
             _ => anyhow::Error::new(e).context(format!("cannot start {program}")),
         })?;
+    running.groups.push(child.id() as i32);
+    drop(running);
     let mut group = Group(child);
     let deadline = Instant::now() + timeout;
 
@@ -64,6 +96,10 @@ pub fn run(cmd: &mut Command, input: &str, timeout: Duration, done: impl Fn(&str
 
     let mut out = String::new();
     loop {
+        // Checked here too: output that keeps coming would never reach the receive timeout
+        if Instant::now() >= deadline {
+            bail!("{program} did not answer within {}s", timeout.as_secs());
+        }
         match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
             Ok(line) => {
                 let line = line.with_context(|| format!("cannot read from {program}"))?;
@@ -73,7 +109,7 @@ pub fn run(cmd: &mut Command, input: &str, timeout: Duration, done: impl Fn(&str
                     return Ok(out);
                 }
             }
-            Err(RecvTimeoutError::Timeout) => bail!("{program} did not answer within {}s", timeout.as_secs()),
+            Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => break,
         }
     }
@@ -104,6 +140,7 @@ mod tests {
     #[test]
     fn reports_timeout_stderr_and_missing_programs() {
         assert!(sh("sleep 30", 200, |_| false).unwrap_err().to_string().contains("did not answer"));
+        assert!(sh("yes", 200, |_| false).unwrap_err().to_string().contains("did not answer"), "busy output");
         assert_eq!(sh("echo not signed in >&2; exit 1", 5000, |_| false).unwrap_err().to_string(), "sh: not signed in");
         let missing = run(&mut Command::new("no-such-cli"), "", Duration::from_secs(1), |_| false);
         assert!(missing.unwrap_err().to_string().contains("not installed"));

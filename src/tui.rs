@@ -1,7 +1,7 @@
 use crate::db::{Current, Db, Point};
 use crate::format;
 use crate::model::{DAY, Pace, Provider, Window};
-use crate::service;
+use crate::{process, service};
 use anyhow::Result;
 use jiff::tz::TimeZone;
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
@@ -13,6 +13,7 @@ use ratatui::widgets::{Axis, Block, Chart, Dataset, GraphType, Paragraph};
 use ratatui::{DefaultTerminal, Frame};
 use std::path::Path;
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::thread::JoinHandle;
 use std::time::Duration;
 
 /// How often an open TUI fetches by itself.
@@ -44,6 +45,7 @@ struct App {
     points: Vec<Point>,
     fetching: usize,
     message: Option<String>,
+    workers: Vec<JoinHandle<()>>,
 }
 
 impl App {
@@ -58,6 +60,7 @@ impl App {
             points: Vec::new(),
             fetching: 0,
             message: None,
+            workers: Vec::new(),
         }
     }
 
@@ -239,13 +242,14 @@ fn level(used: f64, pace: Pace) -> Color {
 
 fn start_refresh(app: &mut App, path: &Path, done: &Sender<Result<()>>) {
     app.fetching = Provider::ALL.len();
+    app.workers.retain(|w| !w.is_finished());
     for provider in Provider::ALL {
         let (path, done) = (path.to_owned(), done.clone());
-        std::thread::spawn(move || {
+        app.workers.push(std::thread::spawn(move || {
             let result = std::panic::catch_unwind(|| service::refresh(&path, provider))
                 .unwrap_or_else(|_| Err(anyhow::anyhow!("the {} fetch crashed", provider.id())));
             let _ = done.send(result);
-        });
+        }));
     }
 }
 
@@ -257,7 +261,13 @@ pub fn run(path: &Path, tz: TimeZone) -> Result<()> {
     let mut terminal = ratatui::try_init()?;
     let (tx, rx) = mpsc::channel();
     let result = event_loop(&mut terminal, &mut app, &db, path, &tx, &rx);
-    ratatui::try_restore()?;
+    let restored = ratatui::try_restore();
+    // Provider CLIs would outlive the TUI otherwise
+    process::cancel_all();
+    for worker in app.workers {
+        let _ = worker.join();
+    }
+    restored?;
     result
 }
 

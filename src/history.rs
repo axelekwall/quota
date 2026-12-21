@@ -1,13 +1,14 @@
 use crate::db::{Db, Point};
 use crate::format;
-use crate::model::{DAY, Provider, Window};
+use crate::model::{HOUR, Provider, Window};
 use anyhow::Result;
-use jiff::Timestamp;
 use jiff::civil::Date;
 use jiff::tz::TimeZone;
+use jiff::{Timestamp, ToSpan};
 use serde::Serialize;
 
-/// A fall of at least this many points is a reset; a smaller one is rounding by the provider.
+/// A fall of at least this many points is a reset, also when it comes before the reset time
+/// (providers grant those). A smaller one is rounding by the provider.
 const RESET_DROP: f64 = 3.0;
 
 #[derive(Debug, PartialEq, Serialize)]
@@ -28,18 +29,21 @@ struct Series {
     days: Vec<Day>,
 }
 
-pub fn by_day(points: &[Point], tz: &TimeZone) -> Vec<Day> {
+/// The points of the quota used between two samples.
+fn used_between(before: &Point, after: &Point) -> f64 {
+    // Claude rounds its reset time, so passing it proves nothing until a new one is given
+    let reset = before.resets_at.is_some_and(|r| r <= after.at && after.resets_at.is_none_or(|new| new - r > HOUR));
+    if reset || before.used - after.used >= RESET_DROP { after.used } else { (after.used - before.used).max(0.0) }
+}
+
+/// `before` is the last sample ahead of `points`, to count the first day's use from.
+pub fn by_day(before: Option<Point>, points: &[Point], tz: &TimeZone) -> Vec<Day> {
     let mut days: Vec<Day> = Vec::new();
-    let mut previous: Option<f64> = None;
+    let mut previous = before;
     for p in points {
         let date = Timestamp::from_second(p.at).unwrap_or_default().to_zoned_datetime(tz.clone()).date();
-        let used = match previous {
-            None => 0.0,
-            Some(before) if p.used >= before => p.used - before,
-            Some(before) if before - p.used >= RESET_DROP => p.used,
-            Some(_) => 0.0,
-        };
-        previous = Some(p.used);
+        let used = previous.map_or(0.0, |before| used_between(&before, p));
+        previous = Some(*p);
         match days.last_mut().filter(|d| d.date == date) {
             Some(d) => {
                 d.peak_percent = d.peak_percent.max(p.used);
@@ -54,15 +58,16 @@ pub fn by_day(points: &[Point], tz: &TimeZone) -> Vec<Day> {
 
 /// Midnight at the start of the range, so that its first day is complete.
 fn start_of_range(now: i64, days: u32, tz: &TimeZone) -> Result<i64> {
-    let first = Timestamp::from_second(now - i64::from(days.saturating_sub(1)) * DAY)?.to_zoned_datetime(tz.clone());
-    Ok(first.start_of_day()?.timestamp().as_second())
+    let today = Timestamp::from_second(now)?.to_zoned_datetime(tz.clone()).date();
+    let first = today.checked_sub(i64::from(days.saturating_sub(1)).days())?;
+    Ok(first.to_zoned_datetime(tz.clone())?.start_of_day()?.timestamp().as_second())
 }
 
 fn series(db: &Db, provider: Option<Provider>, since: i64, tz: &TimeZone) -> Result<Vec<(Provider, Window, Vec<Day>)>> {
     let mut all = Vec::new();
     for p in Provider::ALL.into_iter().filter(|p| provider.is_none_or(|only| only == *p)) {
         for w in db.windows_since(p, since)? {
-            let days = by_day(&db.points(p, &w.id, since)?, tz);
+            let days = by_day(db.last_point_before(p, &w.id, since)?, &db.points(p, &w.id, since)?, tz);
             all.push((p, w, days));
         }
     }
@@ -105,14 +110,41 @@ pub fn render(db: &Db, provider: Option<Provider>, days: u32, json: bool, now: i
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::DAY;
+
+    fn point(at: i64, used: f64, resets_at: i64) -> Point {
+        Point { at, used, resets_at: Some(resets_at) }
+    }
 
     #[test]
     fn use_is_counted_across_resets_but_not_rounding() {
-        let points: Vec<_> =
-            [(0, 40.0), (100, 60.0), (200, 59.0), (300, 5.0), (DAY, 8.0)].map(|(at, used)| Point { at, used }).to_vec();
-        let days = by_day(&points, &TimeZone::UTC);
+        let far = 30 * DAY;
+        let points =
+            [(0, 40.0), (100, 60.0), (200, 59.0), (300, 5.0), (DAY, 8.0)].map(|(at, used)| point(at, used, far));
+        let days = by_day(None, &points, &TimeZone::UTC);
         assert_eq!(days.len(), 2);
         assert_eq!((days[0].peak_percent, days[0].used_points, days[0].samples), (60.0, 25.0, 4));
         assert_eq!((days[1].peak_percent, days[1].used_points), (8.0, 3.0));
+    }
+
+    #[test]
+    fn a_passed_reset_counts_even_when_the_level_rose() {
+        let before = point(900, 10.0, 1000);
+        assert_eq!(used_between(&before, &point(1800, 15.0, 1000 + 5 * HOUR)), 15.0);
+        assert_eq!(used_between(&before, &point(1800, 15.0, 1000)), 5.0, "the same reset time, rounded");
+    }
+
+    #[test]
+    fn the_first_day_counts_from_the_sample_before_it() {
+        let days = by_day(Some(point(-300, 10.0, DAY)), &[point(600, 30.0, DAY)], &TimeZone::UTC);
+        assert_eq!((days.len(), days[0].used_points, days[0].samples), (1, 20.0, 1));
+    }
+
+    #[test]
+    fn ranges_are_calendar_days_across_a_clock_change() {
+        let tz = TimeZone::get("Europe/Stockholm").unwrap();
+        let at = |s: &str| s.parse::<Timestamp>().unwrap().as_second();
+        // 00:30 on 30 March 2026, the night after the clocks went forward
+        assert_eq!(start_of_range(at("2026-03-29T22:30:00Z"), 2, &tz).unwrap(), at("2026-03-28T23:00:00Z"));
     }
 }

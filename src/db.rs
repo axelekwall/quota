@@ -38,6 +38,13 @@ CREATE TABLE unparsed (
 PRAGMA user_version = 1;
 ";
 
+/// Tells a fetch that is still running from one that ended.
+const ADD_FINISHED_AT: &str = "
+ALTER TABLE fetches ADD COLUMN finished_at INTEGER;
+UPDATE fetches SET finished_at = attempted_at;
+PRAGMA user_version = 2;
+";
+
 /// How many unparsed outputs to keep per provider.
 const KEEP_UNPARSED: i64 = 10;
 
@@ -48,6 +55,7 @@ pub struct Db(Connection);
 pub struct Current {
     pub provider: Provider,
     pub attempted_at: Option<i64>,
+    pub finished_at: Option<i64>,
     pub succeeded_at: Option<i64>,
     /// Why the latest attempt failed.
     pub error: Option<String>,
@@ -59,6 +67,7 @@ pub struct Current {
 pub struct Point {
     pub at: i64,
     pub used: f64,
+    pub resets_at: Option<i64>,
 }
 
 pub fn default_path() -> Result<PathBuf> {
@@ -87,8 +96,12 @@ impl Db {
         conn.pragma_update(None, "journal_mode", "WAL")?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         match tx.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))? {
-            0 => tx.execute_batch(SCHEMA)?,
-            1 => {}
+            0 => {
+                tx.execute_batch(SCHEMA)?;
+                tx.execute_batch(ADD_FINISHED_AT)?;
+            }
+            1 => tx.execute_batch(ADD_FINISHED_AT)?,
+            2 => {}
             v => anyhow::bail!("the database has version {v}, from a newer quota"),
         }
         tx.commit()?;
@@ -106,6 +119,12 @@ impl Db {
             params![provider.id(), now, min_interval],
         )?;
         Ok(changed == 1)
+    }
+
+    /// Undoes a claim whose fetch was cancelled.
+    pub fn release_fetch(&self, provider: Provider) -> Result<()> {
+        self.0.execute("UPDATE fetches SET attempted_at = 0 WHERE provider = ?1", [provider.id()])?;
+        Ok(())
     }
 
     pub fn save(&mut self, provider: Provider, at: i64, result: &Result<Vec<Window>, FetchError>) -> Result<()> {
@@ -130,12 +149,15 @@ impl Db {
                     )?;
                 }
                 tx.execute(
-                    "UPDATE fetches SET succeeded_at = ?2, error = NULL WHERE provider = ?1",
+                    "UPDATE fetches SET succeeded_at = ?2, finished_at = ?2, error = NULL WHERE provider = ?1",
                     params![provider.id(), at],
                 )?;
             }
             Err(e) => {
-                tx.execute("UPDATE fetches SET error = ?2 WHERE provider = ?1", params![provider.id(), e.message])?;
+                tx.execute(
+                    "UPDATE fetches SET finished_at = ?2, error = ?3 WHERE provider = ?1",
+                    params![provider.id(), at, e.message],
+                )?;
                 if let Some(raw) = &e.raw {
                     tx.execute(
                         "INSERT INTO unparsed (provider, at, error, raw) VALUES (?1, ?2, ?3, ?4)",
@@ -157,18 +179,18 @@ impl Db {
         let state = self
             .0
             .query_row(
-                "SELECT attempted_at, succeeded_at, error FROM fetches WHERE provider = ?1",
+                "SELECT attempted_at, finished_at, succeeded_at, error FROM fetches WHERE provider = ?1",
                 [provider.id()],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )
             .optional()?;
-        let (attempted_at, succeeded_at, error) = state.unwrap_or_default();
+        let (attempted_at, finished_at, succeeded_at, error) = state.unwrap_or_default();
         let windows = self
             .0
             .prepare(&format!("SELECT {WINDOW} FROM samples WHERE provider = ?1 AND at = ?2 ORDER BY position"))?
             .query_map(params![provider.id(), succeeded_at], window)?
             .collect::<Result<_, _>>()?;
-        Ok(Current { provider, attempted_at, succeeded_at, error, windows })
+        Ok(Current { provider, attempted_at, finished_at, succeeded_at, error, windows })
     }
 
     /// Every window sampled since `since`, with its latest values, including ones the
@@ -189,13 +211,26 @@ impl Db {
     pub fn points(&self, provider: Provider, window: &str, since: i64) -> Result<Vec<Point>> {
         let points = self
             .0
-            .prepare(
-                "SELECT at, used_percent FROM samples WHERE provider = ?1 AND window = ?2 AND at >= ?3 ORDER BY at",
-            )?
-            .query_map(params![provider.id(), window, since], |r| Ok(Point { at: r.get(0)?, used: r.get(1)? }))?
+            .prepare(&format!(
+                "SELECT {POINT} FROM samples WHERE provider = ?1 AND window = ?2 AND at >= ?3 ORDER BY at"
+            ))?
+            .query_map(params![provider.id(), window, since], point)?
             .collect::<Result<_, _>>()?;
         Ok(points)
     }
+
+    pub fn last_point_before(&self, provider: Provider, window: &str, before: i64) -> Result<Option<Point>> {
+        let sql = format!(
+            "SELECT {POINT} FROM samples WHERE provider = ?1 AND window = ?2 AND at < ?3 ORDER BY at DESC LIMIT 1"
+        );
+        Ok(self.0.query_row(&sql, params![provider.id(), window, before], point).optional()?)
+    }
+}
+
+const POINT: &str = "at, used_percent, resets_at";
+
+fn point(r: &Row) -> rusqlite::Result<Point> {
+    Ok(Point { at: r.get(0)?, used: r.get(1)?, resets_at: r.get(2)? })
 }
 
 const WINDOW: &str = "window, label, used_percent, duration_mins, resets_at";
@@ -234,6 +269,19 @@ pub mod tests {
         db.save(p, 3000, &Ok(vec![week(12.0)])).unwrap();
         assert_eq!(db.current(p).unwrap().error, None);
         assert_eq!(db.points(p, "week", 0).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn a_version_1_database_keeps_its_samples() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(SCHEMA).unwrap();
+        conn.execute_batch(
+            "INSERT INTO samples VALUES ('claude', 'week', 1000, 'Week', 10, 10080, 900000, 0);
+             INSERT INTO fetches VALUES ('claude', 1000, 1000, NULL);",
+        )
+        .unwrap();
+        let c = Db::init(conn).unwrap().current(Provider::Claude).unwrap();
+        assert_eq!((c.finished_at, c.windows), (Some(1000), vec![week(10.0)]));
     }
 
     #[test]

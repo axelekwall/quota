@@ -8,7 +8,8 @@ use crate::model::{Provider, Window};
 use anyhow::Result;
 use std::time::Duration;
 
-const TIMEOUT: Duration = Duration::from_secs(45);
+/// The longest a fetch can take.
+pub const TIMEOUT: Duration = Duration::from_secs(45);
 
 pub struct FetchError {
     pub message: String,

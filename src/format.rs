@@ -94,7 +94,7 @@ mod tests {
         assert_eq!(bar(99.0, 4), "███░");
         assert_eq!(bar(100.0, 4), "████");
         assert_eq!([percent(0.4), percent(99.6), percent(100.0)], ["  <1%", " >99%", " 100%"]);
-        let points = [Point { at: 0, used: 0.0 }, Point { at: 10, used: 50.0 }, Point { at: 100, used: 100.0 }];
+        let points = [(0, 0.0), (10, 50.0), (100, 100.0)].map(|(at, used)| Point { at, used, resets_at: None });
         assert_eq!(sparkline(&points, 0, 100, 4), "▅  █");
     }
 
