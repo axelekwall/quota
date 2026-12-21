@@ -3,8 +3,9 @@
 use crate::model::{Provider, Window};
 use crate::providers::FetchError;
 use anyhow::{Context, Result};
-use rusqlite::{Connection, OpenFlags, OptionalExtension, Row, params};
+use rusqlite::{Connection, OptionalExtension, Row, params};
 use std::fs::{OpenOptions, Permissions};
+use std::io::ErrorKind;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -92,22 +93,31 @@ pub fn default_path() -> Result<PathBuf> {
 ///
 /// An existing file must not be opened here: closing any descriptor of it releases the POSIX
 /// locks of every SQLite connection to it in this process.
-fn make_private(path: &Path) -> std::io::Result<()> {
+///
+/// Returns the file's absolute path without symlinks: SQLite names the other files after it,
+/// and can mistake a relative one that starts with `file:` for a URI.
+fn make_private(path: &Path) -> std::io::Result<PathBuf> {
     match OpenOptions::new().create_new(true).write(true).mode(0o600).open(path) {
-        Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => return Err(e),
+        Err(e) if e.kind() != ErrorKind::AlreadyExists => return Err(e),
         _ => {}
     }
-    // SQLite names them after the file a symlink leads to
-    let path = path.canonicalize()?;
+    let real = match path.canonicalize() {
+        // A symlink to a file that is not there yet
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            let target = path.read_link()?;
+            return make_private(&path.parent().unwrap_or(Path::new("")).join(target));
+        }
+        real => real?,
+    };
     for suffix in ["", "-wal", "-shm"] {
-        let mut file = path.as_os_str().to_owned();
+        let mut file = real.as_os_str().to_owned();
         file.push(suffix);
         if std::fs::metadata(&file).is_ok_and(|m| m.permissions().mode() & 0o077 != 0) {
             // Fails only for another user's file, which is theirs to protect
             let _ = std::fs::set_permissions(&file, Permissions::from_mode(0o600));
         }
     }
-    Ok(())
+    Ok(real)
 }
 
 impl Db {
@@ -115,11 +125,8 @@ impl Db {
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir).with_context(|| format!("cannot create {}", dir.display()))?;
         }
-        // Without SQLITE_OPEN_URI: the path is always a file name, as it is for make_private
-        let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-        make_private(path).with_context(|| format!("cannot create {}", path.display()))?;
-        let conn =
-            Connection::open_with_flags(path, flags).with_context(|| format!("cannot open {}", path.display()))?;
+        let real = make_private(path).with_context(|| format!("cannot create {}", path.display()))?;
+        let conn = Connection::open(real).with_context(|| format!("cannot open {}", path.display()))?;
         Db::init(conn).with_context(|| format!("cannot use {}", path.display()))
     }
 
@@ -328,8 +335,8 @@ pub mod tests {
         let dir = std::env::temp_dir().join(format!("quota-private-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let (path, link) = (dir.join("quota.db"), dir.join("link.db"));
-        std::os::unix::fs::symlink(&path, &link).unwrap();
-        let first = Db::open(&path).unwrap();
+        std::os::unix::fs::symlink("quota.db", &link).unwrap();
+        let first = Db::open(&link).unwrap();
         for suffix in ["", "-wal", "-shm"] {
             let file = format!("{}{suffix}", path.display());
             std::fs::set_permissions(file, Permissions::from_mode(0o644)).unwrap();
