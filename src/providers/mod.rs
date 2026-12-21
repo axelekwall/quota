@@ -5,6 +5,7 @@ mod claude;
 mod codex;
 
 use crate::model::{Provider, Window};
+use crate::process::Output;
 use anyhow::Result;
 use std::time::Duration;
 
@@ -18,13 +19,18 @@ pub struct FetchError {
 }
 
 pub fn fetch(provider: Provider, now: i64) -> Result<Vec<Window>, FetchError> {
-    let raw = match provider {
+    let Output { stdout: raw, failure } = match provider {
         Provider::Claude => claude::fetch(),
         Provider::Codex => codex::fetch(),
         Provider::Antigravity => antigravity::fetch(),
     }
     .map_err(|e| FetchError { message: format!("{e:#}"), raw: None })?;
-    parse(provider, &raw, now).map_err(|e| FetchError { message: format!("{e:#}"), raw: Some(raw) })
+    // Parsed first: what a failing CLI printed explains more than its exit status
+    let windows = parse(provider, &raw, now).map_err(|e| FetchError { message: format!("{e:#}"), raw: Some(raw) })?;
+    match failure {
+        Some(message) => Err(FetchError { message, raw: None }),
+        None => Ok(windows),
+    }
 }
 
 fn parse(provider: Provider, raw: &str, now: i64) -> Result<Vec<Window>> {

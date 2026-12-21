@@ -57,10 +57,16 @@ fn main() -> ExitCode {
 fn run(cli: Cli) -> Result<ExitCode> {
     let path = db::default_path()?;
     let tz = TimeZone::system();
+    if !matches!(cli.command, Some(Command::History { .. })) {
+        process::cancel_on_signals()?;
+    }
     match cli.command {
         None => tui::run(&path, tz)?,
         Some(Command::Status { json }) => {
             service::refresh_all(&path)?;
+            if process::cancelled() {
+                return Ok(ExitCode::from(130));
+            }
             let all = service::current(&Db::open(&path)?)?;
             let now = service::now();
             print(&if json { status::json(&all, now)? } else { status::text(&all, now, &tz) })?;
@@ -68,6 +74,9 @@ fn run(cli: Cli) -> Result<ExitCode> {
         }
         Some(Command::Record) => {
             service::refresh_all(&path)?;
+            if process::cancelled() {
+                return Ok(ExitCode::from(130));
+            }
             let all = service::current(&Db::open(&path)?)?;
             for c in &all {
                 if let Some(e) = &c.error {

@@ -1,14 +1,14 @@
 //! `claude -p "/usage"` prints text meant for people. It uses no quota.
 
 use crate::model::{HOUR, Window};
-use crate::process::run;
+use crate::process::{Output, run};
 use anyhow::{Context, Result, bail, ensure};
 use jiff::Timestamp;
 use jiff::civil::{Date, Time};
 use jiff::tz::TimeZone;
 use std::process::Command;
 
-pub fn fetch() -> Result<String> {
+pub fn fetch() -> Result<Output> {
     run(
         Command::new("claude").args([
             "-p",

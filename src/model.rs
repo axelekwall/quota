@@ -72,9 +72,10 @@ pub enum Pace {
 }
 
 impl Window {
-    /// `sampled_at` is when `used` was measured; the rate is computed up to then.
+    /// `sampled_at` is when `used` was measured; the rate is computed up to then. A reset that
+    /// was already past at that time is a rounded one, and says nothing about the sample's age.
     pub fn pace(&self, sampled_at: i64, now: i64) -> Pace {
-        if self.resets_at.is_some_and(|r| r <= now) {
+        if self.resets_at.is_some_and(|r| sampled_at < r && r <= now) {
             return Pace::ResetPassed;
         }
         if self.used >= 100.0 {
@@ -83,6 +84,9 @@ impl Window {
         let (Some(reset), Some(mins)) = (self.resets_at, self.duration_mins) else {
             return Pace::Unknown;
         };
+        if reset <= sampled_at {
+            return Pace::Unknown;
+        }
         let duration = (mins * 60) as f64;
         let start = reset - mins * 60;
         let elapsed = (sampled_at - start) as f64;
@@ -138,5 +142,9 @@ mod tests {
         assert_eq!(weekly(5.0).pace(HOUR, HOUR), Pace::Unknown);
         assert_eq!(Window { resets_at: None, ..weekly(50.0) }.pace(DAY, DAY), Pace::Unknown);
         assert_eq!(weekly(100.0).pace(DAY, 8 * DAY), Pace::ResetPassed);
+        // Sampled just after the reset time the provider still reports
+        let late = 7 * DAY + 600;
+        assert_eq!(weekly(50.0).pace(late, late), Pace::Unknown);
+        assert_eq!(weekly(100.0).pace(late, late), Pace::Exhausted);
     }
 }

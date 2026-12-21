@@ -113,7 +113,7 @@ impl Db {
     pub fn claim_fetch(&self, provider: Provider, now: i64, min_interval: i64) -> Result<bool> {
         let changed = self.0.execute(
             "INSERT INTO fetches (provider, attempted_at) VALUES (?1, ?2)
-             ON CONFLICT (provider) DO UPDATE SET attempted_at = ?2
+             ON CONFLICT (provider) DO UPDATE SET attempted_at = ?2, finished_at = NULL
              -- A time ahead of now comes from a clock that was set back
              WHERE attempted_at <= ?2 - ?3 OR attempted_at > ?2",
             params![provider.id(), now, min_interval],

@@ -1,7 +1,7 @@
 //! `codex app-server` speaks JSON-RPC over stdio, one message per line.
 
 use crate::model::{Window, duration_label};
-use crate::process::run;
+use crate::process::{Output, run};
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 use serde_json::Value;
@@ -17,10 +17,11 @@ const REQUESTS: &str = concat!(
     "\n",
 );
 
-pub fn fetch() -> Result<String> {
+pub fn fetch() -> Result<Output> {
     let out = run(Command::new("codex").arg("app-server"), REQUESTS, super::TIMEOUT, is_answer)?;
     // Notifications come in between; only the answer is worth keeping
-    out.lines().find(|l| is_answer(l)).map(str::to_owned).context("codex ended without answering")
+    let answer = out.stdout.lines().find(|l| is_answer(l)).context("codex ended without answering")?;
+    Ok(Output { stdout: answer.to_owned(), failure: None })
 }
 
 /// The rate limits, or the failure of either request.

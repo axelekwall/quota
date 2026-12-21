@@ -29,20 +29,25 @@ struct Series {
     days: Vec<Day>,
 }
 
-/// The points of the quota used between two samples.
-fn used_between(before: &Point, after: &Point) -> f64 {
+fn was_reset(before: &Point, after: &Point) -> bool {
     // Claude rounds its reset time, so passing it proves nothing until a new one is given
-    let reset = before.resets_at.is_some_and(|r| r <= after.at && after.resets_at.is_none_or(|new| new - r > HOUR));
-    if reset || before.used - after.used >= RESET_DROP { after.used } else { (after.used - before.used).max(0.0) }
+    let passed = before.resets_at.is_some_and(|r| r <= after.at && after.resets_at.is_none_or(|new| new - r > HOUR));
+    passed || before.used - after.used >= RESET_DROP
 }
 
 /// `before` is the last sample ahead of `points`, to count the first day's use from.
 pub fn by_day(before: Option<Point>, points: &[Point], tz: &TimeZone) -> Vec<Day> {
     let mut days: Vec<Day> = Vec::new();
     let mut previous = before;
+    // The highest level since the last reset, so that coming back from a rounding dip is not use
+    let mut level = before.map(|p| p.used);
     for p in points {
         let date = Timestamp::from_second(p.at).unwrap_or_default().to_zoned_datetime(tz.clone()).date();
-        let used = previous.map_or(0.0, |before| used_between(&before, p));
+        if previous.is_some_and(|before| was_reset(&before, p)) {
+            level = Some(0.0);
+        }
+        let used = (p.used - level.unwrap_or(p.used)).max(0.0);
+        level = Some(level.map_or(p.used, |l| l.max(p.used)));
         previous = Some(*p);
         match days.last_mut().filter(|d| d.date == date) {
             Some(d) => {
@@ -119,19 +124,20 @@ mod tests {
     #[test]
     fn use_is_counted_across_resets_but_not_rounding() {
         let far = 30 * DAY;
-        let points =
-            [(0, 40.0), (100, 60.0), (200, 59.0), (300, 5.0), (DAY, 8.0)].map(|(at, used)| point(at, used, far));
+        let points = [(0, 40.0), (100, 60.0), (200, 59.0), (250, 60.0), (300, 5.0), (DAY, 8.0)]
+            .map(|(at, used)| point(at, used, far));
         let days = by_day(None, &points, &TimeZone::UTC);
         assert_eq!(days.len(), 2);
-        assert_eq!((days[0].peak_percent, days[0].used_points, days[0].samples), (60.0, 25.0, 4));
+        assert_eq!((days[0].peak_percent, days[0].used_points, days[0].samples), (60.0, 25.0, 5));
         assert_eq!((days[1].peak_percent, days[1].used_points), (8.0, 3.0));
     }
 
     #[test]
     fn a_passed_reset_counts_even_when_the_level_rose() {
         let before = point(900, 10.0, 1000);
-        assert_eq!(used_between(&before, &point(1800, 15.0, 1000 + 5 * HOUR)), 15.0);
-        assert_eq!(used_between(&before, &point(1800, 15.0, 1000)), 5.0, "the same reset time, rounded");
+        let used = |after| by_day(Some(before), &[after], &TimeZone::UTC)[0].used_points;
+        assert_eq!(used(point(1800, 15.0, 1000 + 5 * HOUR)), 15.0);
+        assert_eq!(used(point(1800, 15.0, 1000)), 5.0, "the same reset time, rounded");
     }
 
     #[test]

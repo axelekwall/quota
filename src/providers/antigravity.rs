@@ -1,13 +1,13 @@
 //! `agy usage --json`, its documented command for scripts.
 
 use crate::model::{Window, duration_label};
-use crate::process::run;
+use crate::process::{Output, run};
 use anyhow::{Context, Result, ensure};
 use jiff::Timestamp;
 use serde::Deserialize;
 use std::process::Command;
 
-pub fn fetch() -> Result<String> {
+pub fn fetch() -> Result<Output> {
     run(
         // mise sets agy's version, and a timer has none of the shell's environment
         Command::new("agy").args(["usage", "--json"]).env("AGY_CLI_DISABLE_AUTO_UPDATE", "1"),

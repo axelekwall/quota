@@ -25,13 +25,15 @@ const GAP: i64 = 45 * 60;
 const RANGES: [(&str, i64); 3] = [("24 hours", DAY), ("7 days", 7 * DAY), ("30 days", 30 * DAY)];
 /// Terminals narrower than this get a short bar, to keep the pace in view.
 const WIDE: u16 = 110;
-const TREND_WIDTH: usize = 24;
+/// The trend gets the space the other columns leave, within these bounds.
+const MAX_TREND: usize = 24;
+const MIN_TREND: usize = 6;
 
 struct Row {
     provider: Provider,
     window: Window,
     sampled_at: i64,
-    trend: String,
+    trend: Vec<Point>,
 }
 
 struct App {
@@ -72,12 +74,11 @@ impl App {
         for c in &self.providers {
             for w in &c.windows {
                 let from = self.now - w.trend_span();
-                let points = db.points(c.provider, &w.id, from)?;
                 self.rows.push(Row {
                     provider: c.provider,
                     window: w.clone(),
                     sampled_at: c.succeeded_at.unwrap_or(self.now),
-                    trend: format::sparkline(&points, from, self.now, TREND_WIDTH),
+                    trend: db.points(c.provider, &w.id, from)?,
                 });
             }
         }
@@ -168,7 +169,7 @@ impl App {
                 if index == self.selected {
                     selected_line = lines.len();
                 }
-                lines.push(self.row_line(row, index == self.selected, label_width, bar_width));
+                lines.push(self.row_line(row, index == self.selected, label_width, bar_width, area.width as usize));
                 index += 1;
             }
         }
@@ -177,21 +178,25 @@ impl App {
         frame.render_widget(Paragraph::new(lines).scroll((scroll as u16, 0)), area);
     }
 
-    fn row_line(&self, row: &Row, selected: bool, label_width: usize, bar_width: usize) -> Line<'static> {
+    fn row_line(&self, row: &Row, selected: bool, label_width: usize, bar_width: usize, width: usize) -> Line<'static> {
         let w = &row.window;
         let pace = w.pace(row.sampled_at, self.now);
         let color = level(w.used, pace);
-        let span_label = if w.trend_span() == DAY { "24h" } else { "7d" };
-        let line = Line::from(vec![
+        let span_label = if w.trend_span() == DAY { "24h" } else { " 7d" };
+        let mut line = Line::from(vec![
             if selected { "› ".cyan().bold() } else { "  ".into() },
             Span::from(format!("{:<label_width$}  ", w.label)),
             Span::styled(format::bar(w.used, bar_width), color),
             Span::styled(format!(" {}  ", format::percent(w.used)), Style::from(color).bold()),
             Span::from(format!("{:<20}  ", format::reset(w.resets_at, self.now, &self.tz))),
             Span::styled(format!("{:<20}  ", format::pace(pace, self.now, &self.tz)), color),
-            format!("{span_label:>3} ").dark_gray(),
-            row.trend.clone().cyan(),
         ]);
+        let room = width.saturating_sub(line.width() + span_label.len() + 1).min(MAX_TREND);
+        if room >= MIN_TREND {
+            let trend = format::sparkline(&row.trend, self.now - w.trend_span(), self.now, room);
+            line.push_span(format!("{span_label} ").dark_gray());
+            line.push_span(trend.cyan());
+        }
         if pace == Pace::ResetPassed { line.dim() } else { line }
     }
 
@@ -283,6 +288,9 @@ fn event_loop(
     let mut refreshed_at = app.now;
     let mut loaded_at = app.now;
     loop {
+        if process::cancelled() {
+            return Ok(());
+        }
         app.now = service::now();
         while let Ok(result) = rx.try_recv() {
             app.fetching -= 1;
@@ -342,7 +350,11 @@ mod tests {
     use ratatui::backend::TestBackend;
 
     fn screen(app: &App) -> String {
-        let mut terminal = Terminal::new(TestBackend::new(110, 20)).unwrap();
+        screen_of(app, 110)
+    }
+
+    fn screen_of(app: &App, width: u16) -> String {
+        let mut terminal = Terminal::new(TestBackend::new(width, 20)).unwrap();
         terminal.draw(|f| app.draw(f)).unwrap();
         terminal.backend().to_string()
     }
@@ -363,6 +375,11 @@ mod tests {
         let table = screen(&app);
         assert!(table.contains("› Week") && table.contains(" 40%"), "{table}");
         assert!(table.contains("! login required") && table.contains("! no data yet"), "{table}");
+
+        for width in [85, 95, 110, 130] {
+            let row = screen_of(&app, width).lines().find(|l| l.contains('›')).unwrap().to_owned();
+            assert!(row.contains('▄') || !row.contains("7d"), "the newest sample is cut off at {width}: {row}");
+        }
 
         assert!(app.key(KeyCode::Enter));
         app.load_points(&db).unwrap();
