@@ -89,8 +89,14 @@ pub fn default_path() -> Result<PathBuf> {
 
 /// Creates the file for the owner only, and closes an existing one to others. SQLite gives
 /// its -wal and -shm files the database's permissions.
+///
+/// An existing file must not be opened here: closing any descriptor of it releases the POSIX
+/// locks of every SQLite connection to it in this process.
 fn make_private(path: &Path) -> std::io::Result<()> {
-    OpenOptions::new().create(true).append(true).mode(0o600).open(path)?;
+    match OpenOptions::new().create_new(true).write(true).mode(0o600).open(path) {
+        Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => return Err(e),
+        _ => {}
+    }
     for suffix in ["", "-wal", "-shm"] {
         let mut file = path.as_os_str().to_owned();
         file.push(suffix);
@@ -327,6 +333,34 @@ pub mod tests {
         drop(db);
         std::fs::remove_dir_all(&dir).unwrap();
         assert_eq!(modes, [0o600; 3], "the database, -wal and -shm");
+    }
+
+    #[test]
+    fn opening_again_keeps_the_locks_of_an_open_connection() {
+        let path = std::env::temp_dir().join(format!("quota-locks-{}.db", std::process::id()));
+        let db = Db::open(&path).unwrap();
+        // In WAL mode the main file is locked only while exclusive; a rollback journal shows it
+        db.0.pragma_update(None, "journal_mode", "DELETE").unwrap();
+        db.0.execute_batch("BEGIN EXCLUSIVE").unwrap();
+        make_private(&path).unwrap();
+        // Locks do not conflict within a process, so a forked child has to look
+        let file = std::fs::File::open(&path).unwrap();
+        let locked = unsafe {
+            let child = libc::fork();
+            if child == 0 {
+                let mut lock: libc::flock = std::mem::zeroed();
+                lock.l_type = libc::F_WRLCK as _;
+                lock.l_whence = libc::SEEK_SET as _;
+                libc::fcntl(std::os::fd::AsRawFd::as_raw_fd(&file), libc::F_GETLK, &mut lock);
+                libc::_exit((lock.l_type != libc::F_UNLCK as libc::c_short) as i32);
+            }
+            let mut status = 0;
+            libc::waitpid(child, &mut status, 0);
+            libc::WEXITSTATUS(status) == 1
+        };
+        drop((file, db));
+        std::fs::remove_file(&path).unwrap();
+        assert!(locked);
     }
 
     #[test]
