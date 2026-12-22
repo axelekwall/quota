@@ -220,8 +220,8 @@ impl App {
         let w = &row.window;
         let pace = w.pace(row.sampled_at, self.now);
         let color = level(w.used, pace);
-        let resets = history::resets(&self.points, w, self.now);
-        let next_reset = w.resets_at.filter(|r| *r > self.now);
+        let resets = history::resets(&self.points, w);
+        let next_reset = w.resets_at.filter(|r| *r > self.now && !w.is_idle(row.sampled_at));
 
         let block = Block::bordered().title(format!(" {} {} · {range_name} ", row.provider.name(), w.label).bold());
         let inner = block.inner(area);
@@ -234,6 +234,7 @@ impl App {
         let mut line = Line::from(Span::styled(format!("{} used", format::percent(w.used).trim()), color).bold());
         line.push_span(match w.resets_at {
             None => " · no reset time".into(),
+            Some(_) if w.is_idle(row.sampled_at) => " · not started".into(),
             Some(at) if at <= self.now => " · reset passed".into(),
             at => format!(" · resets in {}", format::reset(at, self.now, &self.tz)),
         });
@@ -252,7 +253,10 @@ impl App {
         }
         // The future gets at most as much room as the past
         let to = next_reset.map_or(self.now, |r| r.min(self.now + length));
-        let projection = projection(w, row.sampled_at, pace, to, plot.width as usize);
+        let projection = match pace {
+            Pace::ResetPassed => Vec::new(),
+            _ => projection(w, row.sampled_at, to, plot.width as usize),
+        };
 
         let past: Vec<i64> = resets.into_iter().filter(|r| *r >= from).collect();
         // Resets close together would hide the rest, so they become ticks
@@ -303,8 +307,9 @@ impl App {
 }
 
 /// `count` points along the line from the last sample to where its pace leads, up to `to`.
-fn projection(window: &Window, sampled_at: i64, pace: Pace, to: i64, count: usize) -> Vec<(f64, f64)> {
-    let (end, level) = match (pace, window.resets_at) {
+fn projection(window: &Window, sampled_at: i64, to: i64, count: usize) -> Vec<(f64, f64)> {
+    // The pace as of now would move a run-out time that has passed
+    let (end, level) = match (window.pace(sampled_at, sampled_at), window.resets_at) {
         (Pace::Ok { projected_percent }, Some(reset)) => (reset, projected_percent),
         (Pace::RunsOut { at }, _) => (at, 100.0),
         _ => return Vec::new(),
@@ -462,10 +467,7 @@ mod tests {
 
     #[test]
     fn the_projection_follows_the_pace_and_ends_at_the_edge() {
-        let line = |used, sampled_at, to| {
-            let w = week(used);
-            projection(&w, sampled_at, w.pace(sampled_at, sampled_at), to, 10)
-        };
+        let line = |used, sampled_at, to| projection(&week(used), sampled_at, to, 10);
         let reset = week(0.0).resets_at.unwrap();
         let half = reset - 7 * DAY / 2;
         assert_eq!(line(30.0, half, reset).last(), Some(&(reset as f64, 60.0)));

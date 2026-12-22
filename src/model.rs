@@ -103,6 +103,13 @@ impl Window {
         }
     }
 
+    /// Whether the window had not started when it was sampled. Providers can report the reset of
+    /// such a window as one full duration ahead, which moves along with the clock.
+    pub fn is_idle(&self, sampled_at: i64) -> bool {
+        let length = self.duration_mins.map(|m| m * MINUTE);
+        self.used == 0.0 && self.resets_at.zip(length).is_some_and(|(r, length)| r - sampled_at >= length - 5 * MINUTE)
+    }
+
     /// How far back a trend of this window is worth showing.
     pub fn trend_span(&self) -> i64 {
         match self.duration_mins {
