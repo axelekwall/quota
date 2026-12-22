@@ -218,7 +218,11 @@ impl App {
         let (range_name, length) = RANGES[range];
         let from = self.now - length;
         let w = &row.window;
-        let pace = w.pace(row.sampled_at, self.now);
+        // As of the sample, so that a run-out time that has passed stays where it was
+        let pace = match w.pace(row.sampled_at, self.now) {
+            Pace::ResetPassed => Pace::ResetPassed,
+            _ => w.pace(row.sampled_at, row.sampled_at),
+        };
         let color = level(w.used, pace);
         let resets = history::resets(&self.points, w);
         let next_reset = w.resets_at.filter(|r| *r > self.now && !w.is_idle(row.sampled_at));
@@ -238,9 +242,14 @@ impl App {
             Some(at) if at <= self.now => " · reset passed".into(),
             at => format!(" · resets in {}", format::reset(at, self.now, &self.tz)),
         });
-        if pace != Pace::Unknown {
-            line.push_span(Span::styled(format!(" · {}", format::pace(pace, self.now, &self.tz)), color));
-        }
+        let pace_text = match pace {
+            Pace::Unknown => String::new(),
+            Pace::RunsOut { at } if at <= self.now => {
+                format!(" · projected to run out {}", format::clock(at, self.now, &self.tz))
+            }
+            _ => format!(" · {}", format::pace(pace, self.now, &self.tz)),
+        };
+        line.push_span(Span::styled(pace_text, color));
         if let Some(at) = resets.last() {
             line.push_span(format!(" · last reset {}", format::clock(*at, self.now, &self.tz)).dark_gray());
         }
@@ -253,10 +262,7 @@ impl App {
         }
         // The future gets at most as much room as the past
         let to = next_reset.map_or(self.now, |r| r.min(self.now + length));
-        let projection = match pace {
-            Pace::ResetPassed => Vec::new(),
-            _ => projection(w, row.sampled_at, to, plot.width as usize),
-        };
+        let projection = projection(w, row.sampled_at, pace, to, plot.width as usize);
 
         let past: Vec<i64> = resets.into_iter().filter(|r| *r >= from).collect();
         // Resets close together would hide the rest, so they become ticks
@@ -307,9 +313,8 @@ impl App {
 }
 
 /// `count` points along the line from the last sample to where its pace leads, up to `to`.
-fn projection(window: &Window, sampled_at: i64, to: i64, count: usize) -> Vec<(f64, f64)> {
-    // The pace as of now would move a run-out time that has passed
-    let (end, level) = match (window.pace(sampled_at, sampled_at), window.resets_at) {
+fn projection(window: &Window, sampled_at: i64, pace: Pace, to: i64, count: usize) -> Vec<(f64, f64)> {
+    let (end, level) = match (pace, window.resets_at) {
         (Pace::Ok { projected_percent }, Some(reset)) => (reset, projected_percent),
         (Pace::RunsOut { at }, _) => (at, 100.0),
         _ => return Vec::new(),
@@ -467,7 +472,10 @@ mod tests {
 
     #[test]
     fn the_projection_follows_the_pace_and_ends_at_the_edge() {
-        let line = |used, sampled_at, to| projection(&week(used), sampled_at, to, 10);
+        let line = |used, sampled_at, to| {
+            let w = week(used);
+            projection(&w, sampled_at, w.pace(sampled_at, sampled_at), to, 10)
+        };
         let reset = week(0.0).resets_at.unwrap();
         let half = reset - 7 * DAY / 2;
         assert_eq!(line(30.0, half, reset).last(), Some(&(reset as f64, 60.0)));
@@ -518,6 +526,13 @@ mod tests {
         for (width, height) in [(20, 5), (3, 3), (110, 9)] {
             screen_of(&app, width, height);
         }
+
+        // The time stays where the last sample put it when no newer one comes
+        record(&mut db, Provider::Claude, now + 60, Ok(vec![week(90.0)]));
+        app.now = now + 80_000;
+        app.load(&db).unwrap();
+        let chart = screen(&app);
+        assert!(chart.contains("projected to run out Sat 21:49"), "{chart}");
         assert!(app.key(KeyCode::Esc), "esc closes the chart first");
         assert!(!app.key(KeyCode::Esc));
     }
