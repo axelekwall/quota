@@ -31,6 +31,9 @@ pub fn cancelled() -> bool {
     RUNNING.lock().unwrap().cancelled || signalled()
 }
 
+/// How long the program may take to end by itself after a signal.
+const END_TIME: Duration = Duration::from_secs(2);
+
 /// Set by the signal handler.
 static STOP: OnceLock<Arc<AtomicBool>> = OnceLock::new();
 
@@ -52,6 +55,9 @@ pub fn cancel_on_signals() -> Result<()> {
             std::thread::sleep(Duration::from_millis(100));
         }
         cancel_all();
+        // The TUI may never get to check: crossterm reads forever from a terminal that is gone
+        std::thread::sleep(END_TIME);
+        std::process::exit(130);
     });
     Ok(())
 }
