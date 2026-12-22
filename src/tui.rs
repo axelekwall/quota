@@ -1,7 +1,7 @@
 use crate::db::{Current, Db, Point};
 use crate::format;
 use crate::model::{DAY, Pace, Provider, Window};
-use crate::{process, service};
+use crate::{history, process, service};
 use anyhow::Result;
 use jiff::tz::TimeZone;
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
@@ -89,7 +89,10 @@ impl App {
 
     fn load_points(&mut self, db: &Db) -> Result<()> {
         self.points = match (self.chart, self.rows.get(self.selected)) {
-            (Some(range), Some(row)) => db.points(row.provider, &row.window.id, self.now - RANGES[range].1)?,
+            (Some(range), Some(row)) => {
+                // The samples before the range tell of a reset at its start
+                db.points(row.provider, &row.window.id, self.now - RANGES[range].1 - history::LEAD)?
+            }
             _ => Vec::new(),
         };
         Ok(())
@@ -214,35 +217,106 @@ impl App {
     fn draw_chart(&self, frame: &mut Frame, area: Rect, row: &Row, range: usize) {
         let (range_name, length) = RANGES[range];
         let from = self.now - length;
-        let title = format!(" {} {} · {range_name} ", row.provider.name(), row.window.label);
-        let block = Block::bordered().title(title.bold());
-        if self.points.is_empty() {
-            frame.render_widget(Paragraph::new("No samples in this range yet.").block(block), area);
+        let w = &row.window;
+        let pace = w.pace(row.sampled_at, self.now);
+        let color = level(w.used, pace);
+        let resets = history::resets(&self.points, w, self.now);
+        let next_reset = w.resets_at.filter(|r| *r > self.now);
+
+        let block = Block::bordered().title(format!(" {} {} · {range_name} ", row.provider.name(), w.label).bold());
+        let inner = block.inner(area);
+        frame.render_widget(block, area);
+        let legend_height = if inner.height >= 10 { 1 } else { 0 };
+        let [facts, legend, plot] =
+            Layout::vertical([Constraint::Length(1), Constraint::Length(legend_height), Constraint::Min(0)])
+                .areas(inner);
+
+        let mut line = Line::from(Span::styled(format!("{} used", format::percent(w.used).trim()), color).bold());
+        line.push_span(match w.resets_at {
+            None => " · no reset time".into(),
+            Some(at) if at <= self.now => " · reset passed".into(),
+            at => format!(" · resets in {}", format::reset(at, self.now, &self.tz)),
+        });
+        if pace != Pace::Unknown {
+            line.push_span(Span::styled(format!(" · {}", format::pace(pace, self.now, &self.tz)), color));
+        }
+        if let Some(at) = resets.last() {
+            line.push_span(format!(" · last reset {}", format::clock(*at, self.now, &self.tz)).dark_gray());
+        }
+        frame.render_widget(line, facts);
+
+        let shown: Vec<Point> = self.points.iter().filter(|p| p.at >= from).copied().collect();
+        if shown.is_empty() {
+            frame.render_widget(Paragraph::new("No samples in this range yet."), plot);
             return;
         }
-        let coordinates: Vec<Vec<(f64, f64)>> = self
-            .points
-            .chunk_by(|a, b| b.at - a.at <= GAP)
+        // The future gets at most as much room as the past
+        let to = next_reset.map_or(self.now, |r| r.min(self.now + length));
+        let projection = projection(w, row.sampled_at, pace, to, plot.width as usize);
+
+        let past: Vec<i64> = resets.into_iter().filter(|r| *r >= from).collect();
+        // Resets close together would hide the rest, so they become ticks
+        let top = if past.len() * 4 > plot.width as usize { 10.0 } else { 100.0 };
+        let mut reset_lines: Vec<_> = past.iter().map(|r| [(*r as f64, 0.0), (*r as f64, top)]).collect();
+        reset_lines.extend(next_reset.filter(|r| *r <= to).map(|r| [(r as f64, 0.0), (r as f64, 100.0)]));
+        let now_line: Vec<_> = (0..=20).map(|i| (self.now as f64, f64::from(i) * 5.0)).collect();
+        let used: Vec<Vec<(f64, f64)>> = shown
+            .chunk_by(|a, b| b.at - a.at <= GAP && !history::was_reset(a, b))
             .map(|part| part.iter().map(|p| (p.at as f64, p.used)).collect())
             .collect();
-        let datasets = coordinates
-            .iter()
-            .map(|part| {
-                Dataset::default().marker(Marker::Braille).graph_type(GraphType::Line).style(Color::Cyan).data(part)
-            })
-            .collect();
-        let label = |at| format::clock(at, self.now, &self.tz);
+
+        let mut key = vec!["━ used".cyan()];
+        if !projection.is_empty() {
+            key.push(Span::styled("  ┄ projected", color));
+        }
+        if !reset_lines.is_empty() {
+            key.push("  ┃ reset".magenta());
+        }
+        if to > self.now {
+            key.push("  ┊ now".dark_gray());
+        }
+        frame.render_widget(Line::from(key), legend);
+
+        let dataset = |graph, color, data| {
+            Dataset::default().marker(Marker::Braille).graph_type(graph).style(Style::from(color)).data(data)
+        };
+        // Later ones are drawn over earlier ones
+        let mut datasets: Vec<Dataset> = Vec::new();
+        if to > self.now {
+            datasets.push(dataset(GraphType::Scatter, Color::DarkGray, &now_line));
+        }
+        datasets.extend(reset_lines.iter().map(|l| dataset(GraphType::Line, Color::Magenta, l)));
+        datasets.push(dataset(GraphType::Scatter, color, &projection));
+        datasets.extend(used.iter().map(|part| dataset(GraphType::Line, Color::Cyan, part)));
+
+        let label = |at| if at == self.now { "now".into() } else { format::clock(at, self.now, &self.tz) };
         let chart = Chart::new(datasets)
-            .block(block)
             .x_axis(
                 Axis::default()
-                    .bounds([from as f64, self.now as f64])
-                    .labels([label(from), label(from + length / 2), "now".into()])
+                    .bounds([from as f64, to as f64])
+                    .labels([label(from), label(from + (to - from) / 2), label(to)])
                     .style(Color::DarkGray),
             )
             .y_axis(Axis::default().bounds([0.0, 100.0]).labels(["0%", "50%", "100%"]).style(Color::DarkGray));
-        frame.render_widget(chart, area);
+        frame.render_widget(chart, plot);
     }
+}
+
+/// `count` points along the line from the last sample to where its pace leads, up to `to`.
+fn projection(window: &Window, sampled_at: i64, pace: Pace, to: i64, count: usize) -> Vec<(f64, f64)> {
+    let (end, level) = match (pace, window.resets_at) {
+        (Pace::Ok { projected_percent }, Some(reset)) => (reset, projected_percent),
+        (Pace::RunsOut { at }, _) => (at, 100.0),
+        _ => return Vec::new(),
+    };
+    let (start, length) = (sampled_at as f64, (end - sampled_at).max(1) as f64);
+    let shown = (end.min(to) - sampled_at).max(0) as f64;
+    (0..=count)
+        .map(|i| {
+            let ahead = shown * i as f64 / count.max(1) as f64;
+            (start + ahead, window.used + (level - window.used) * ahead / length)
+        })
+        .collect()
 }
 
 /// The width left for a trend after the other columns and its label, if it is enough.
@@ -387,6 +461,21 @@ mod tests {
     }
 
     #[test]
+    fn the_projection_follows_the_pace_and_ends_at_the_edge() {
+        let line = |used, sampled_at, to| {
+            let w = week(used);
+            projection(&w, sampled_at, w.pace(sampled_at, sampled_at), to, 10)
+        };
+        let reset = week(0.0).resets_at.unwrap();
+        let half = reset - 7 * DAY / 2;
+        assert_eq!(line(30.0, half, reset).last(), Some(&(reset as f64, 60.0)));
+        assert_eq!(line(30.0, half, half + 7 * DAY / 4).last(), Some(&((half + 7 * DAY / 4) as f64, 45.0)));
+        let (at, level) = *line(80.0, half, reset).last().unwrap();
+        assert!(at < reset as f64 && level == 100.0, "stops where the quota runs out");
+        assert!(line(100.0, half, reset).is_empty() && line(5.0, reset - 7 * DAY + 60, reset).is_empty());
+    }
+
+    #[test]
     fn shows_rows_and_failures_and_opens_the_chart() {
         let mut db = memory();
         let now = 800_000;
@@ -421,6 +510,12 @@ mod tests {
         app.load_points(&db).unwrap();
         let chart = screen(&app);
         assert!(chart.contains("Claude Week · 7 days") && chart.contains("100%"), "{chart}");
+        let facts = chart.lines().find(|l| l.contains("40% used")).unwrap();
+        assert!(facts.contains("resets in 1d 3h") && facts.contains("48% at reset"), "{chart}");
+        assert!(chart.contains("projected") && chart.contains("┃ reset"), "{chart}");
+        for (width, height) in [(20, 5), (3, 3), (110, 9)] {
+            screen_of(&app, width, height);
+        }
         assert!(app.key(KeyCode::Esc), "esc closes the chart first");
         assert!(!app.key(KeyCode::Esc));
     }

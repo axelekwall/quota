@@ -1,6 +1,7 @@
 use serde::Serialize;
 
-pub const HOUR: i64 = 3600;
+pub const MINUTE: i64 = 60;
+pub const HOUR: i64 = 60 * MINUTE;
 pub const DAY: i64 = 24 * HOUR;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
