@@ -15,10 +15,7 @@ concurrency:
 
 jobs:
   test:
-    strategy:
-      matrix:
-        os: [ubuntu-24.04, macos-26]
-    runs-on: ${{ matrix.os }}
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -35,7 +32,8 @@ jobs:
           # Static, so one binary runs on any distribution
           - { os: ubuntu-24.04, target: x86_64-unknown-linux-musl }
           - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl }
-          - { os: macos-26, target: aarch64-apple-darwin }
+          # Built with zig as the linker: GitHub's macOS runners are often unavailable
+          - { os: ubuntu-24.04, target: aarch64-apple-darwin }
     runs-on: ${{ matrix.os }}
     env:
       TARGET: ${{ matrix.target }}
@@ -44,12 +42,31 @@ jobs:
         with:
           persist-credentials: false
       - run: rustup toolchain install stable --profile minimal --target "$TARGET" && rustup default stable
-      - if: runner.os == 'Linux'
-        run: sudo apt-get update -q && sudo apt-get install -qy musl-tools
-      - run: cargo build --release --locked --target "$TARGET"
-      - run: |
+      - if: endsWith(matrix.target, '-musl')
+        run: |
+          sudo apt-get update -q && sudo apt-get install -qy musl-tools
+          cargo build --release --locked --target "$TARGET"
           "target/$TARGET/release/quota" --version
           QUOTA_DB="$RUNNER_TEMP/quota.db" "target/$TARGET/release/quota" history
+      - if: endsWith(matrix.target, '-darwin')
+        env:
+          ZIG: https://ziglang.org/download/0.17.1/zig-x86_64-linux-0.17.1.tar.xz
+          ZIG_SHA256: 3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a
+          ZIGBUILD: https://github.com/rust-cross/cargo-zigbuild/releases/download/v0.25.1/cargo-zigbuild-x86_64-unknown-linux-musl.tar.xz
+          ZIGBUILD_SHA256: 20a4b392889ff06823585df5df214db0ba10d083763efe2aa52f097f3fbb6715
+        run: |
+          mkdir "$RUNNER_TEMP/zig" "$RUNNER_TEMP/zigbuild"
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/zig.tar.xz" "$ZIG"
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/zigbuild.tar.xz" "$ZIGBUILD"
+          echo "$ZIG_SHA256  $RUNNER_TEMP/zig.tar.xz" | sha256sum -c
+          echo "$ZIGBUILD_SHA256  $RUNNER_TEMP/zigbuild.tar.xz" | sha256sum -c
+          tar -xf "$RUNNER_TEMP/zig.tar.xz" --strip-components 1 -C "$RUNNER_TEMP/zig"
+          tar -xf "$RUNNER_TEMP/zigbuild.tar.xz" --strip-components 1 -C "$RUNNER_TEMP/zigbuild"
+          export PATH="$RUNNER_TEMP/zig:$RUNNER_TEMP/zigbuild:$PATH"
+          cargo zigbuild --release --locked --target "$TARGET"
+          # It cannot run here
+          file "target/$TARGET/release/quota" | grep 'Mach-O 64-bit arm64 executable'
+      - run: |
           tar -czf "quota-$TARGET.tar.gz" LICENSE -C "target/$TARGET/release" quota
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
