@@ -34,8 +34,10 @@ struct Series {
 
 pub fn was_reset(before: &Point, after: &Point) -> bool {
     // Claude rounds its reset time, so passing it proves nothing until a new one is given
-    let passed = before.resets_at.is_some_and(|r| r <= after.at && after.resets_at.is_none_or(|new| new - r > HOUR));
-    passed || before.used - after.used >= RESET_DROP
+    let renewed = before.resets_at.is_some_and(|r| after.resets_at.is_none_or(|new| new - r > HOUR));
+    let passed = before.resets_at.is_some_and(|r| r <= after.at);
+    let emptied = before.used > 0.0 && after.used == 0.0;
+    (renewed && (passed || emptied)) || before.used - after.used >= RESET_DROP
 }
 
 /// When the window was reset, as far as the samples and its reported reset times tell. A reset
@@ -167,6 +169,10 @@ mod tests {
 
         assert_eq!(resets(&[point(900, 14.0, 1000), unset]), [1000], "no new window yet");
         assert_eq!(resets(&[point(900, 60.0, 9000), point(1800, 5.0, 19_000)]), [1800], "granted early");
+        let light = point(900, 2.0, 9000);
+        assert_eq!(resets(&[light, unset]), [1800], "early, after little use");
+        assert_eq!(resets(&[light, point(1800, 0.0, 1800 + 5 * HOUR)]), [1800], "the same, with a moving time");
+        assert_eq!(resets(&[light, point(1800, 0.0, 9000)]), [0; 0], "a rounding dip");
         assert_eq!(resets(&[point(900, 14.0, 1000), point(1100, 14.0, 1000)]), [0; 0], "passed, but not reset");
         assert_eq!(resets(&[point(900, 14.0, 9000), point(1800, 14.0, 9001)]), [0; 0], "a second of jitter");
 
