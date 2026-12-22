@@ -6,3 +6,4 @@
   account and credit ids from anything added there.
 - Release: set `version` in `Cargo.toml` on the default branch, then push the tag `v<version>`.
   CI builds the binaries and creates the GitHub release.
+- CI has no macOS runner: it builds that binary on Linux, and neither tests nor runs it.

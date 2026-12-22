@@ -103,11 +103,11 @@ impl Window {
         }
     }
 
-    /// Whether the window had not started when it was sampled. Providers can report the reset of
-    /// such a window as one full duration ahead, which moves along with the clock.
+    /// Whether the window had not started when it was sampled. Providers report such a window
+    /// without a reset time, or with one a full duration ahead that moves along with the clock.
     pub fn is_idle(&self, sampled_at: i64) -> bool {
-        let length = self.duration_mins.map(|m| m * MINUTE);
-        self.used == 0.0 && self.resets_at.zip(length).is_some_and(|(r, length)| r - sampled_at >= length - 5 * MINUTE)
+        let Some(mins) = self.duration_mins else { return false };
+        self.used == 0.0 && self.resets_at.is_none_or(|r| r - sampled_at >= (mins - 5) * MINUTE)
     }
 
     /// How far back a trend of this window is worth showing.
@@ -143,6 +143,15 @@ mod tests {
         // 80% after 3.5 days reaches 100% after 4.375 days
         assert_eq!(weekly(80.0).pace(half, half), Pace::RunsOut { at: 378_000 });
         assert_eq!(weekly(100.0).pace(half, half), Pace::Exhausted);
+    }
+
+    #[test]
+    fn an_unused_window_is_idle_until_its_reset_time_stands_still() {
+        assert!(weekly(0.0).is_idle(0));
+        assert!(Window { resets_at: None, ..weekly(0.0) }.is_idle(0));
+        assert!(!weekly(0.0).is_idle(HOUR), "it has started");
+        assert!(!Window { resets_at: None, ..weekly(1.0) }.is_idle(0));
+        assert!(!Window { resets_at: None, duration_mins: None, ..weekly(0.0) }.is_idle(0), "nothing is known");
     }
 
     #[test]
