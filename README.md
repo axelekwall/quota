@@ -12,6 +12,11 @@ Shows how much of the Claude, Codex and Antigravity subscriptions is used, and k
 TUI keys: `↑`/`↓` select, `enter` opens a window's history, `←`/`→` change its range,
 `r` refreshes, `esc` goes back, `q` quits.
 
+A window's history marks its past resets and the next one, and extends the current pace to
+that reset. Later resets are not shown: a 5-hour window starts when it is first used, so their
+times are not known, and an unused one is shown as not started. The part after now is at most
+as long as the chosen range.
+
 ## Install
 
 Releases have binaries for Linux (x64, arm64) and macOS (arm64). With [mise](https://mise.jdx.dev):

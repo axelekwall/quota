@@ -12,7 +12,7 @@ use serde::Serialize;
 const RESET_DROP: f64 = 3.0;
 
 /// How far ahead of the range to read, to know the level it starts from: the longest window.
-const LEAD: i64 = 7 * DAY;
+pub const LEAD: i64 = 7 * DAY;
 
 #[derive(Debug, PartialEq, Serialize)]
 pub struct Day {
@@ -32,10 +32,23 @@ struct Series {
     days: Vec<Day>,
 }
 
-fn was_reset(before: &Point, after: &Point) -> bool {
+pub fn was_reset(before: &Point, after: &Point) -> bool {
     // Claude rounds its reset time, so passing it proves nothing until a new one is given
     let passed = before.resets_at.is_some_and(|r| r <= after.at && after.resets_at.is_none_or(|new| new - r > HOUR));
     passed || before.used - after.used >= RESET_DROP
+}
+
+/// When the window was reset, as far as the samples and its reported reset times tell. A reset
+/// time that passed after the last sample is not among them: the next sample has to confirm it.
+pub fn resets(points: &[Point], window: &Window) -> Vec<i64> {
+    // Nothing is reset when the moving reset time of an idle window passes
+    let idle = |p: &Point| Window { used: p.used, resets_at: p.resets_at, ..window.clone() }.is_idle(p.at);
+    points
+        .windows(2)
+        .filter(|pair| was_reset(&pair[0], &pair[1]) && !idle(&pair[0]))
+        // One that came early, or later than reported, was somewhere between the samples
+        .map(|pair| pair[0].resets_at.map_or(pair[1].at, |r| r.clamp(pair[0].at, pair[1].at)))
+        .collect()
 }
 
 /// Leaves out the days before `from`; their points only tell what was used by then.
@@ -143,6 +156,23 @@ mod tests {
         let used = |after| by_day(&[before, after], 0, &TimeZone::UTC)[0].used_points;
         assert_eq!(used(point(1800, 15.0, 1000 + 5 * HOUR)), 15.0);
         assert_eq!(used(point(1800, 15.0, 1000)), 5.0, "the same reset time, rounded");
+    }
+
+    #[test]
+    fn resets_are_found_at_their_time() {
+        let session =
+            Window { id: "s".into(), label: "5h".into(), used: 0.0, duration_mins: Some(300), resets_at: None };
+        let resets = |points: &[Point]| resets(points, &session);
+        let unset = Point { at: 1800, used: 0.0, resets_at: None };
+
+        assert_eq!(resets(&[point(900, 14.0, 1000), unset]), [1000], "no new window yet");
+        assert_eq!(resets(&[point(900, 60.0, 9000), point(1800, 5.0, 19_000)]), [1800], "granted early");
+        assert_eq!(resets(&[point(900, 14.0, 1000), point(1100, 14.0, 1000)]), [0; 0], "passed, but not reset");
+        assert_eq!(resets(&[point(900, 14.0, 9000), point(1800, 14.0, 9001)]), [0; 0], "a second of jitter");
+
+        // The reset time of an unused window moves with the clock, also across a long gap
+        let idle = [0, 900, 10 * HOUR].map(|at| point(at, 0.0, at + 5 * HOUR));
+        assert_eq!(resets(&idle), [0; 0]);
     }
 
     #[test]
