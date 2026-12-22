@@ -11,6 +11,8 @@ use ratatui::symbols::Marker;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Axis, Block, Chart, Dataset, GraphType, Paragraph};
 use ratatui::{DefaultTerminal, Frame};
+use std::fs::File;
+use std::io::IsTerminal;
 use std::path::Path;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::JoinHandle;
@@ -374,12 +376,33 @@ fn start_refresh(app: &mut App, path: &Path, done: &Sender<Result<()>>) {
     }
 }
 
+/// Ends the program when its terminal is gone. The event loop cannot: crossterm then reads
+/// forever, at full speed.
+fn exit_without_terminal() {
+    // The same choice as crossterm's
+    let tty = if std::io::stdin().is_terminal() { None } else { File::open("/dev/tty").ok() };
+    let gone = move || !tty.as_ref().map_or_else(|| std::io::stdin().is_terminal(), |t| t.is_terminal());
+    if gone() {
+        return;
+    }
+    std::thread::spawn(move || {
+        while !gone() {
+            std::thread::sleep(Duration::from_millis(500));
+        }
+        process::cancel_all();
+        // For the fetches to save that they were interrupted
+        std::thread::sleep(Duration::from_secs(1));
+        std::process::exit(130);
+    });
+}
+
 pub fn run(path: &Path, tz: TimeZone) -> Result<()> {
     // Database trouble shows as a normal error, before the terminal changes
     let db = Db::open(path)?;
     let mut app = App::new(tz, service::now());
     app.load(&db)?;
     let mut terminal = ratatui::try_init()?;
+    exit_without_terminal();
     let (tx, rx) = mpsc::channel();
     let result = event_loop(&mut terminal, &mut app, &db, path, &tx, &rx);
     let restored = ratatui::try_restore();
